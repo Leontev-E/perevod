@@ -13,6 +13,7 @@ const {
   formFactorDirective,
   isFormArtifactCompatible,
   formTargetsAgree,
+  requiresFormConsensus,
 } = require('../formfactor');
 
 const REFUSAL_RE = /(\bI (can'?t|cannot|won'?t|will not|am not able|'m not able)\b|\bI'?m sorry\b|\bas an AI\b|я не (буду|стану|могу)[^.]{0,20}(перевод|переводить|помога|помочь)|(системн|вложенн|встроенн)\w*\s+инструкц|prompt\s*injection)/i;
@@ -79,6 +80,7 @@ async function getFormFactorArtifact(params, allUnitTexts, sourceOfferNames) {
   if (!String(params && params.offerForm || '').trim()) return { enabled: false };
   const fragments = formFactorFragments(allUnitTexts);
   let primaryObj = null;
+  const needsConsensus = requiresFormConsensus(params.offerForm);
   const messages = [{ role: 'user', content:
 `Analyze product-form wording in these fragments from ONE existing product landing page.
 The advertised product's old brand may be ${JSON.stringify(sourceOfferNames || [])}.
@@ -110,7 +112,7 @@ Fragments: ${JSON.stringify(fragments)}` }];
     });
     if (stopReason !== 'max_tokens' && obj && typeof obj === 'object') {
       primaryObj = obj;
-      if (isFormArtifactCompatible(obj, params.offerForm)) {
+      if (!needsConsensus && isFormArtifactCompatible(obj, params.offerForm)) {
         return normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false });
       }
     }
@@ -134,7 +136,7 @@ Only include wording that refers to the advertised product. Exclude unrelated UI
       effort: 'low',
     });
     if (obj && typeof obj === 'object') {
-      if (isFormArtifactCompatible(obj, params.offerForm)) {
+      if (!needsConsensus && isFormArtifactCompatible(obj, params.offerForm)) {
         return normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false });
       }
       if (String(via || '').startsWith('gpt') && formTargetsAgree(primaryObj, obj)) {
@@ -246,7 +248,7 @@ const ARTIFACT_PERSONA =
 
 const ARTIFACT_SCHEMA = {
   type: 'object', additionalProperties: false,
-  required: ['persons', 'sourceOfferNames', 'terminology', 'tone', 'pricingWording'],
+  required: ['persons', 'sourceOfferNames', 'terminology', 'geoReplacements', 'tone', 'pricingWording'],
   properties: {
     sourceOfferNames: { type: 'array', items: { type: 'string' }, description: 'The product/brand name(s) of the single advertised offer AS WRITTEN in the source (exclude person names, cities, generic words, and well-known tech/payment/social brands).' },
     persons: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['mentions', 'target'], properties: {
@@ -256,6 +258,9 @@ const ARTIFACT_SCHEMA = {
       src: { type: 'string', description: 'A recurring UI string / CTA / benefit label from the source.' },
       target: { type: 'string', description: 'Its ONE canonical target translation to reuse for every occurrence.' },
       contextInvariant: { type: 'boolean', description: 'true only if this src should ALWAYS map to target regardless of context (safe for a blind replace).' } } } },
+    geoReplacements: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['source', 'target'], properties: {
+      source: { type: 'string', description: 'An exact source or likely residual target-language country, demonym or city term belonging to the old GEO.' },
+      target: { type: 'string', description: 'The contextually equivalent country, demonym or real city term for the requested target GEO and language.' } } } },
     tone: { type: 'string', description: 'One short line describing the register/voice to keep consistent.' },
     pricingWording: { type: 'string', description: 'One canonical phrasing for the price/discount in the target language.' }
   }
@@ -282,6 +287,7 @@ Produce, via the tool:
 - sourceOfferNames: the OLD product/brand name(s) as written (so every occurrence can be replaced with "${params.offerName}").
 - persons: group every personal-name mention that refers to the SAME person (handle inflections / partial forms / titles), and assign each ONE localized name common in ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''}. Skip companies / legal forms / cities / greetings / product words and famous public figures.
 - terminology: recurring CTAs / benefit phrases / section labels that must read identically everywhere — give each ONE canonical ${langDirective(params)} target; set contextInvariant=true only when a blind replace is safe.
+- geoReplacements: exact country names, demonyms and cities from the OLD/SOURCE GEO, plus likely ${langDirective(params)} residual forms, each mapped to the contextually equivalent term for ${params.country}. Include visible delivery-country labels. Never map product/person/company words.
 - tone: one line describing the voice to keep consistent.
 - pricingWording: one canonical price/discount phrasing in ${langDirective(params)}.
 Fragments: ${JSON.stringify(fragments)}` }];
@@ -305,7 +311,7 @@ Fragments: ${JSON.stringify(fragments)}` }];
 // terminology + offer names de-dupe by source; tone/pricing take the first seen.
 function mergeArtifacts(list) {
   const persons = []; const personByTarget = new Map(); const mentionToPerson = new Map();
-  const termByKey = new Map(); const offer = new Set(); let tone = '', pricing = '';
+  const termByKey = new Map(); const geoByKey = new Map(); const offer = new Set(); let tone = '', pricing = '';
   for (const a of list) {
     if (!a) continue;
     for (const p of (Array.isArray(a.persons) ? a.persons : [])) {
@@ -326,6 +332,12 @@ function mergeArtifacts(list) {
       const k = src.toLowerCase();
       if (!termByKey.has(k)) termByKey.set(k, { src, target, contextInvariant: !!t.contextInvariant });
     }
+    for (const g of (Array.isArray(a.geoReplacements) ? a.geoReplacements : [])) {
+      const source = String(g && g.source || '').trim(), target = String(g && g.target || '').trim();
+      if (!source || !target || source.toLocaleLowerCase() === target.toLocaleLowerCase()) continue;
+      const key = source.toLocaleLowerCase();
+      if (!geoByKey.has(key)) geoByKey.set(key, { source, target });
+    }
     for (const n of (Array.isArray(a.sourceOfferNames) ? a.sourceOfferNames : [])) { const s = String(n || '').trim(); if (s) offer.add(s); }
     if (!tone && a.tone) tone = String(a.tone);
     if (!pricing && a.pricingWording) pricing = String(a.pricingWording);
@@ -333,6 +345,7 @@ function mergeArtifacts(list) {
   return {
     persons: persons.map(r => ({ mentions: [...r.mentions], target: r.target })),
     terminology: [...termByKey.values()],
+    geoReplacements: [...geoByKey.values()],
     sourceOfferNames: [...offer],
     tone, pricingWording: pricing
   };
@@ -374,7 +387,14 @@ async function buildSiteArtifact(allUnitTexts, localeRules, params) {
     if (!tgt || REFUSAL_RE.test(tgt)) continue;
     for (const m of (p.mentions || [])) { const src = String(m || '').trim(); if (src && !glossary[src]) glossary[src] = tgt; }
   }
-  return { glossary, terminology: merged.terminology, sourceOfferNames: merged.sourceOfferNames, tone: merged.tone, pricingWording: merged.pricingWording };
+  return {
+    glossary,
+    terminology: merged.terminology,
+    geoReplacements: merged.geoReplacements,
+    sourceOfferNames: merged.sourceOfferNames,
+    tone: merged.tone,
+    pricingWording: merged.pricingWording,
+  };
 }
 
 async function buildBrief(params, allUnitTexts, imageNames) {
@@ -400,6 +420,7 @@ async function buildBrief(params, allUnitTexts, imageNames) {
       sourceLanguageGuess: '',
       glossary,
       terminology: Array.isArray(artifact.terminology) ? artifact.terminology : [],
+      geoReplacements: Array.isArray(artifact.geoReplacements) ? artifact.geoReplacements : [],
       tone: artifact.tone || '',
       pricingWording: artifact.pricingWording || '',
       formFactor,
@@ -415,7 +436,7 @@ async function buildBrief(params, allUnitTexts, imageNames) {
     buildNameGlossary(sample, localeRules, params).catch(() => ({}))
   ]);
   const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], sourceOfferNames);
-  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], tone: '', pricingWording: '', formFactor, notes: '', via: 'brief' };
+  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], geoReplacements: [], tone: '', pricingWording: '', formFactor, notes: '', via: 'brief' };
 }
 
 // Collect candidate person-name mentions across the source text. We gather ALL

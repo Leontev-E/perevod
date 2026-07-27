@@ -64,6 +64,12 @@ test('all agent entry points wire the shared form-factor directive', () => {
   }
 });
 
+test('whole-site artifact explicitly extracts source GEO replacements', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'agents', 'controller.js'), 'utf8');
+  assert.match(source, /geoReplacements/);
+  assert.match(source, /country names, demonyms and cities/i);
+});
+
 test('image analysis has a strong-model fallback and reports unverified images', () => {
   const root = path.join(__dirname, '..', 'src');
   const imageSource = fs.readFileSync(path.join(root, 'agents', 'imageAgent.js'), 'utf8');
@@ -186,6 +192,16 @@ test('custom form factor is accepted only when two independent agents agree', as
     assert.equal(agreed.consensusConfirmed, true);
     assert.equal(agreed.targetProductForm, 'emulsión');
 
+    kie.claudeToolJson = async () => ({ obj: artifact('эмульсия'), stopReason: 'tool_use' });
+    kie.orchestrateJson = async () => ({ obj: artifact('эмульсия'), via: 'claude' });
+    const echoedByOneFamily = await controller.getFormFactorArtifact(
+      params({ offerForm: 'эмульсия' }),
+      ['Take two capsules.'],
+      ['OldCaps'],
+    );
+    assert.equal(echoedByOneFamily.artifactUnavailable, true);
+
+    kie.claudeToolJson = async () => ({ obj: artifact('emulsión'), stopReason: 'tool_use' });
     kie.orchestrateJson = async () => ({ obj: artifact('tabletas'), via: 'gpt-5-5' });
     const disagreed = await controller.getFormFactorArtifact(
       params({ offerForm: 'эмульсия' }),

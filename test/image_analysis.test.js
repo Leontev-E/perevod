@@ -16,6 +16,13 @@ test('vision fallback continues on empty, refusal-shaped and malformed JSON', ()
     textItems: [],
     brandOnImage: false,
   }), null);
+  assert.equal(normalizeImageAnalysis({
+    category: 'text_graphic',
+    hasText: true,
+    textItems: [],
+    brandOnImage: false,
+    note: 'I cannot assist with this image.',
+  }), null);
 });
 
 test('valid vision JSON is normalized without inventing fields', () => {

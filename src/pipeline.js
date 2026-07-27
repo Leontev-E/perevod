@@ -18,6 +18,7 @@ const controller = require('./agents/controller');
 const imageAgent = require('./agents/imageAgent');
 const lessons = require('./lessons');
 const { injectFormKit } = require('./formkits/inject');
+const { enforceGeoConsistency, verifyGeoConsistency, enforceGeoSignoff } = require('./geoConsistency');
 const {
   resolveFormFactorConsistency,
   verifyFormFactor,
@@ -167,12 +168,17 @@ async function runJob(job) {
     {
       const enf = enforceConsistency(translations, brief, job.params);
       if (enf.hits) log(id, 'progress', `Согласованность (детерм.): ${enf.hits} правок имён/терминов`);
+      const geoEnf = enforceGeoConsistency(translations, brief);
+      if (geoEnf.hits) log(id, 'progress', `GEO (детерм.): ${geoEnf.hits} остаточных упоминаний исходного гео заменено`);
       // Consistency VERIFICATION (measured invariant): TM integrity + residual
       // brand/name leaks after enforcement. Reported to the human sign-off.
       const vc = verifyConsistency(allUnits, translations, brief, job.params);
+      const geoVc = verifyGeoConsistency(translations, brief);
+      vc.geoRules = geoVc.rules;
+      vc.geoResidue = geoVc.residue;
       report.consistency = vc;
-      if (vc.tmViolations || vc.offerLeaks || vc.glossaryResidue) {
-        log(id, 'warn', `Проверка согласованности: TM-расхождений ${vc.tmViolations}, утечек бренда ${vc.offerLeaks}, остаток имён ${vc.glossaryResidue} — см. отчёт`);
+      if (vc.tmViolations || vc.offerLeaks || vc.glossaryResidue || vc.geoResidue) {
+        log(id, 'warn', `Проверка согласованности: TM-расхождений ${vc.tmViolations}, утечек бренда ${vc.offerLeaks}, остаток имён ${vc.glossaryResidue}, GEO ${vc.geoResidue} — см. отчёт`);
       } else {
         log(id, 'progress', `Проверка согласованности: чисто (уник. строк ${vc.uniqueSources}, TM-расхождений 0, утечек бренда 0)`);
       }
@@ -252,6 +258,17 @@ async function runJob(job) {
       } else if (!ff.artifactUnavailable) {
         log(id, 'progress', `Форм-фактор, финальная проверка: чисто (${ff.postflightChecked || 0} фрагментов)`);
       }
+    }
+
+    // Independent raw-file GEO scan after every downstream text/JS/polish pass.
+    // Protected API/error/success files stay excluded exactly as in the pipeline.
+    const finalRawText = collectRawTextFiles(siteRoot);
+    report.geoPostflight = verifyGeoConsistency(finalRawText, brief);
+    if (report.consistency) report.consistency.geoPostflightResidue = report.geoPostflight.residue;
+    if (report.geoPostflight.residue) {
+      log(id, 'warn', `GEO, финальная проверка: осталось ${report.geoPostflight.residue} упоминаний исходной страны/города`);
+    } else if (report.geoPostflight.rules) {
+      log(id, 'progress', `GEO, финальная проверка: чисто (${report.geoPostflight.rules} правил)`);
     }
 
     // ---- 6. images (Claude vision -> GPT Image 2 -> resize guard) ----
@@ -369,6 +386,7 @@ async function runJob(job) {
     };
     let signoff = await controller.finalSignoff(summary);
     signoff = enforceFormFactorSignoff(signoff, report.formFactor);
+    signoff = enforceGeoSignoff(signoff, report.geoPostflight);
 
     report.totals = {
       textFiles: perFile.length,
@@ -431,6 +449,19 @@ function collectFinalFormFactorState(perFile, params) {
   return { units, translations, states };
 }
 
+function collectRawTextFiles(siteRoot) {
+  const rawFiles = {};
+  const candidates = files.walkFiles(siteRoot).filter(file => {
+    if (files.isExcludedFile(file.relpath)) return false;
+    return ['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json', '.css']
+      .includes(path.extname(file.relpath).toLowerCase());
+  });
+  for (const file of candidates) {
+    try { rawFiles[file.relpath] = files.readTextFile(file.abspath).text; } catch { /* reported elsewhere */ }
+  }
+  return rawFiles;
+}
+
 async function finalFormFactorPass(id, perFile, params, brief, backupDir, previousReport, siteRoot) {
   const state = collectFinalFormFactorState(perFile, params);
   const repaired = await resolveFormFactorConsistency(
@@ -474,14 +505,7 @@ async function finalFormFactorPass(id, perFile, params, brief, backupDir, previo
 
   // A fresh extraction makes this independent from both the repair model's
   // "ignored" list and the in-memory text used before serialization.
-  const rawFiles = {};
-  const rawCandidates = files.walkFiles(siteRoot).filter(file => {
-    if (files.isExcludedFile(file.relpath)) return false;
-    return ['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json', '.css'].includes(path.extname(file.relpath).toLowerCase());
-  });
-  for (const file of rawCandidates) {
-    try { rawFiles[file.relpath] = files.readTextFile(file.abspath).text; } catch { /* reported elsewhere */ }
-  }
+  const rawFiles = collectRawTextFiles(siteRoot);
   const scan = verifyRawFormFactorFiles(rawFiles, brief, params);
   const visibleState = collectFinalFormFactorState(perFile, params);
   const visibleScan = verifyFormFactor(visibleState.translations, brief, params);

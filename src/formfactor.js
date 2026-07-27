@@ -72,6 +72,10 @@ function formFamily(value) {
   return match ? match[0] : '';
 }
 
+function requiresFormConsensus(requestedForm) {
+  return !formFamily(requestedForm);
+}
+
 function comparableForm(value) {
   return clean(value)
     .normalize('NFKD')
@@ -376,6 +380,7 @@ function mergePostflightFormReport(previous, finalScan, pass = {}) {
 module.exports = {
   normalizeFormArtifact,
   formFamily,
+  requiresFormConsensus,
   isFormArtifactCompatible,
   formTargetsAgree,
   formFactorDirective,
