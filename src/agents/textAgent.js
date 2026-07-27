@@ -14,6 +14,8 @@ const cfg = require('../config');
 const kie = require('../kie');
 const lessons = require('../lessons');
 const { langDirective } = require('../util/lang');
+const { formFactorDirective } = require('../formfactor');
+const { isRefusal } = require('../refusal');
 
 const MAX_UNITS_PER_BATCH = parseInt(process.env.TEXT_BATCH_UNITS || '10', 10);
 
@@ -29,6 +31,7 @@ function systemPrompt(params, brief) {
 ``,
 `TARGET: natural, fluent ${langDirective(params)} as written for ${params.country}.`,
 `PRODUCT NAME: the product/brand is now called "${params.offerName}". Replace EVERY occurrence of the old name(s) ${JSON.stringify(srcNames)} — including inside «», quotes, headings and reviews — with "${params.offerName}". NEVER keep the old name and NEVER translate it literally (e.g. do not turn a brand into a descriptive phrase).`,
+formFactorDirective(params, b),
 free
   ? `PRICING: this is a FREE giveaway (price "${params.newPrice}", ${params.discount} off). Use natural free wording; do NOT say the user pays and do NOT contradictorily mix "free" with "discount". If the source shows a specific price or a partial discount, convert it to free wording.`
   : `PRICING: current price "${params.newPrice}" ${params.currency}; old/crossed-out "${params.oldPrice}" ${params.currency}; discount "${params.discount}". Apply wherever a price/discount appears. IMPORTANT: if the source presents the product as free / gratis / "100%" / "0" cost, you MUST convert that to this PAID promo — write "${params.newPrice} ${params.currency}" and "${params.discount}" off; never keep "free"/"gratis"/"100%"/"0" for the product price.`,
@@ -107,8 +110,9 @@ async function callClaude(batch, params, brief, minimal) {
     ? batch.map(u => ({ id: u.gid, text: u.text }))
     : batch.map(u => ({ id: u.gid, ctx: u.ctx, kind: u.kind, text: u.text }));
   const hints = relevantHintsLine(batch, brief);
+  const formLine = formFactorDirective(params, brief);
   const header = minimal
-    ? `Target language: ${langDirective(params)} (${params.country}). Product name: ${params.offerName}. Price now ${params.newPrice} ${params.currency}, was ${params.oldPrice} ${params.currency}.${hints}\nTranslate each text. Call the translations tool with an entry for EVERY id.\n`
+    ? `Target language: ${langDirective(params)} (${params.country}). Product name: ${params.offerName}. Price now ${params.newPrice} ${params.currency}, was ${params.oldPrice} ${params.currency}.${formLine ? '\n' + formLine : ''}${hints}\nTranslate each text. Call the translations tool with an entry for EVERY id.\n`
     : `Translate/localize these fragments. Call the translations tool with a target for all ${batch.length} ids.${hints}\n\n`;
   const messages = [{ role: 'user', content: header + JSON.stringify(payload) }];
   // Structured output via a forced tool call (clean id->text map, no prefill/
@@ -143,6 +147,7 @@ async function callGpt(batch, params, brief) {
   const input =
 `Translate every "text" into natural ${langDirective(params)} as spoken in ${params.country}.\n` +
 `Product name: replace old name(s) ${JSON.stringify(b.sourceOfferNames || [])} with "${params.offerName}" everywhere; never keep or literally translate the old name.\n` +
+(formFactorDirective(params, b) ? formFactorDirective(params, b) + '\n' : '') +
 (free ? `Pricing: FREE giveaway (price ${params.newPrice}); use free wording, no "discount".\n`
       : `Pricing: now ${params.newPrice} ${params.currency}, was ${params.oldPrice} ${params.currency}, ${params.discount} off.\n`) +
 `GEO: country=${lr.countryNativeName || params.country}, phone prefix=${lr.phonePrefix || 'local'}; localize cities and personal names to ${params.country}. Output 100% in ${langDirective(params)}.\n` +
@@ -167,6 +172,7 @@ async function callChatModel(model, batch, params, brief) {
   const user =
 `Translate every "text" into natural ${langDirective(params)} for ${params.country}. Render the product as "${params.offerName}"${(b.sourceOfferNames && b.sourceOfferNames.length) ? ` (replacing old name(s) ${JSON.stringify(b.sourceOfferNames)})` : ''}. ` +
 `${b.pricingMode === 'free' ? 'The product is offered at no cost.' : `Price ${params.newPrice} ${params.currency}.`} Country=${lr.countryNativeName || params.country}, phone=${lr.phonePrefix || 'local'}; localize cities/names. Output 100% ${langDirective(params)}. Preserve KIEPHP<n>ENDK, {vars}, HTML, URLs.\n` +
+(formFactorDirective(params, b) ? formFactorDirective(params, b) + '\n' : '') +
 (hints ? hints : '') +
 `Return ONLY JSON {"<id>":"<translation>"} for all ${payload.length} ids.\n` + JSON.stringify(payload);
   const text = await kie.chatCompletion(model, [{ role: 'system', content: sys }, { role: 'user', content: user }], { maxTokens: 8000 });
@@ -178,13 +184,12 @@ async function callChatModel(model, batch, params, brief) {
 // plain "translate this sentence" — so this is the base case of the recursion.
 // Bilingual refusal/meta-commentary detector — catches cases where the model
 // replies with a refusal instead of a translation (which must NOT be inserted).
-const REFUSAL_RE = /(\bI (can'?t|cannot|won'?t|will not|am not able|'m not able)\b|\bI'?m sorry\b|\bas an AI\b|я не (буду|стану|могу)[^.]{0,20}(перевод|переводить|помога|помочь)|не могу[^.]{0,15}(перевод|переводить|помочь|вам помочь)|не буду[^.]{0,15}(перевод|переводить)|отказыва\w+[^.]{0,15}перевод|(системн|вложенн|встроенн)\w*\s+инструкц|prompt\s*injection|игнорир\w*\s+инструкц|according to.{0,20}instructions)/i;
-function isRefusal(t) { return REFUSAL_RE.test(t); }
 
 function singleSysNeutral(params, brief) {
   const b = brief || {}; const lr = b.localeRules || {};
   return `Translate the user's single text fragment into natural ${langDirective(params)} for ${params.country}. Output ONLY the translated text — no quotes, no notes, no commentary. ` +
     `Render the product as "${params.offerName}"${(b.sourceOfferNames && b.sourceOfferNames.length) ? ` (replacing "${b.sourceOfferNames.join('", "')}")` : ''}. ` +
+    `${formFactorDirective(params, b)} ` +
     `${b.pricingMode === 'free' ? 'If pricing is mentioned, it is free of charge.' : ''} ` +
     `Use cities/personal names typical of ${params.country}; phone prefix ${lr.phonePrefix || 'local'}. ` +
     `Keep any KIEPHP<digits>ENDK tokens, {vars}, %s, HTML tags/entities and URLs exactly.`;
@@ -192,7 +197,7 @@ function singleSysNeutral(params, brief) {
 function singleSysRepair(params, brief) {
   const b = brief || {};
   return `You repair machine-translation output. The text below is a website string that still contains words in a foreign language. Rewrite it ENTIRELY in fluent ${langDirective(params)}. Output only the corrected ${langDirective(params)} text, nothing else. ` +
-    `Render the product as "${params.offerName}". Keep any KIEPHP<digits>ENDK tokens, {vars}, HTML tags/entities and URLs exactly.`;
+    `Render the product as "${params.offerName}". ${formFactorDirective(params, b)} Keep any KIEPHP<digits>ENDK tokens, {vars}, HTML tags/entities and URLs exactly.`;
 }
 
 // Translate one fragment as plain text. First Sonnet 5 (two framings), then the

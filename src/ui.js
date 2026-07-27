@@ -95,6 +95,8 @@ function layout(title, body, opts) {
   const action = o.home === false ? `<a class="btn blue" href="/">＋ Новый</a>` : '';
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · Перевод лендингов</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="alternate icon" type="image/png" href="/favicon.png">
 ${FONTS}<style>${CSS}</style></head><body>
 <div class="orbw" id="ow1"><div class="orb o1"></div></div><div class="orbw" id="ow2"><div class="orb o2"></div></div><div class="orbw" id="ow3"><div class="orb o3"></div></div>
 <div class="wrap">
@@ -156,6 +158,14 @@ function uploadPage(opts) {
     <div class="field" style="grid-column:span 2"><label>Название оффера</label><input type="text" name="offerName" placeholder="Например: ArtroFlex" required>
       <span class="hint">Как назвать продукт в переводе — подставим везде: в текст, формы и на картинки.</span></div>
   </div>
+  <div class="field">
+    <label>Новый форм-фактор <span class="hint" style="display:inline">— по желанию</span></label>
+    <input type="text" name="offerForm" list="offer-form-options" placeholder="Например: гель" autocomplete="off">
+    <datalist id="offer-form-options">
+      ${['гель','крем','мазь','капсулы','таблетки','свечи','саше','порошок','капли','спрей','сироп','пластырь','чай / сбор'].map(v => `<option value="${v}">`).join('')}
+    </datalist>
+    <span class="hint">Если не выбран новый форм-фактор, сохраним исходный. При замене перепишем связанные инструкции без выдумывания дозировки.</span>
+  </div>
   <div class="grid3">
     <div class="field"><label>Цена сейчас</label><input type="text" name="newPrice" placeholder="49" required></div>
     <div class="field"><label>Цена до скидки</label><input type="text" name="oldPrice" placeholder="98" required></div>
@@ -203,9 +213,10 @@ if(fkt)fkt.addEventListener('change',function(){fkw.style.display=fkt.checked?'b
 
 function jobPage(job) {
   const p = job.params;
+  const formSummary = p.offerForm ? ` · <span class="muted">Форм-фактор: ${esc(p.offerForm)}</span>` : '';
   return layout('Перевод', `<div class="card">
   <div class="row" style="justify-content:space-between">
-    <div style="font-weight:600"><b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span></div>
+    <div style="font-weight:600"><b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}</div>
     <span class="pill run" id="status">${esc(job.status)}</span>
   </div>
   <div id="result" style="margin-top:16px"></div>
@@ -215,16 +226,17 @@ function jobPage(job) {
 var JOB=${JSON.stringify(job.id)};
 var logEl=document.getElementById('log'),statusEl=document.getElementById('status'),resEl=document.getElementById('result');
 function line(ev){var cls='l-'+(ev.type||'');var pre=ev.type==='step'?'▶ ':(ev.type==='warn'?'⚠ ':(ev.type==='error'?'✖ ':(ev.type==='file'?'':(ev.type==='image'?'':(ev.type==='done'?'✔ ':'· ')))));var d=document.createElement('div');d.className=cls;d.textContent=pre+(ev.msg||'');logEl.appendChild(d);logEl.scrollTop=logEl.scrollHeight;}
-function setStatus(s){var m={done:'готово',error:'ошибка',running:'в работе',queued:'в очереди'};statusEl.textContent=m[s]||s;statusEl.className='pill '+(s==='done'?'ok':(s==='error'?'err':'run'));}
-function showResult(r){if(!r)return;var h='<div class="card lift" style="box-shadow:0 24px 50px -18px rgba(5,150,105,.4),inset 0 1px 0 rgba(255,255,255,.9)"><div class="tag" style="margin-bottom:14px;color:#059669">Готово</div><h2>Готово 🎉</h2><div class="row" style="margin-top:14px"><a class="btn green" href="'+r.zip+'">⬇ Скачать ZIP</a> <a class="btn blue" href="'+r.preview+'" target="_blank">👁 Превью</a> <a class="btn ghost" href="/">＋ Новый перевод</a></div>';
+function setStatus(s){var m={done:'готово',review:'нужна проверка',error:'ошибка',running:'в работе',queued:'в очереди'};statusEl.textContent=m[s]||s;statusEl.className='pill '+(s==='done'?'ok':(s==='review'?'warn':(s==='error'?'err':'run')));}
+function showResult(r){if(!r)return;var needsReview=!!(r.signoff&&r.signoff.verdict==='review');var title=needsReview?'Нужна проверка':'Готово';var icon=needsReview?'⚠':'🎉';var color=needsReview?'#b45309':'#059669';var shadow=needsReview?'rgba(180,83,9,.35)':'rgba(5,150,105,.4)';var h='<div class="card lift" style="box-shadow:0 24px 50px -18px '+shadow+',inset 0 1px 0 rgba(255,255,255,.9)"><div class="tag" style="margin-bottom:14px;color:'+color+'">'+title+'</div><h2>'+title+' '+icon+'</h2><div class="row" style="margin-top:14px"><a class="btn green" href="'+r.zip+'">⬇ Скачать ZIP</a> <a class="btn blue" href="'+r.preview+'" target="_blank">👁 Превью</a> <a class="btn ghost" href="/">＋ Новый перевод</a></div>';if(r.signoff&&r.signoff.message){h+='<div class="alert'+(needsReview?'':' ok')+'" style="margin-top:16px">'+esc(r.signoff.message)+'</div>';}
 if(r.report&&r.report.render&&r.report.render.verdict){var rv=r.report.render;if(rv.verdict==='regression'){h+='<div class="alert" style="margin-top:16px">Возможно, где-то поехал элемент — на всякий случай откройте превью и проверьте глазами.</div>';}else if(rv.verdict==='ok'){h+='<div class="alert ok" style="margin-top:16px">Проверили в настоящем браузере — вёрстка и форма на месте.</div>';}}
 if(r.report&&r.report.totals){var t=r.report.totals;h+='<div style="margin-top:16px"><div class="kv"><span>Переведено фрагментов</span><b>'+(t.units-(t.missing||0))+' / '+t.units+'</b></div><div class="kv"><span>Откатов (защита вёрстки)</span><b>'+(t.filesRolledBack||0)+'</b></div><div class="kv"><span>Картинок обновлено</span><b>'+(t.imagesChanged||0)+' / '+(t.imagesTotal||0)+'</b></div></div>';}
+if(r.report&&r.report.formFactor&&r.report.formFactor.enabled){var ff=r.report.formFactor;h+='<div style="margin-top:18px"><b>Проверка форм-фактора</b><div class="kv"><span>Целевой форм-фактор</span><b>'+esc(ff.target||ff.requested||'—')+'</b></div><div class="kv"><span>Исправлено упоминаний</span><b>'+(ff.corrected||0)+'</b></div><div class="kv"><span>Нерешённых упоминаний</span><b>'+(ff.unresolved||0)+'</b></div><div class="kv"><span>Картинок требуют проверки</span><b>'+(ff.imageUnverified||0)+'</b></div></div>';if(ff.unresolved){h+='<div class="alert" style="margin-top:12px">Остались сомнительные упоминания старого форм-фактора — проверьте их в превью.</div>';}if(ff.imageUnverified){h+='<div class="alert" style="margin-top:12px">На части изображений форм-фактор не удалось подтвердить автоматически — проверьте их в превью.</div>';}}
 if(r.report&&r.report.images){var imgs=r.report.images.filter(function(i){return i.changed;});if(imgs.length){h+='<div style="margin-top:18px"><b>Картинки: до / после</b>';imgs.forEach(function(i){h+='<div class="imgcmp"><figure><img src="'+i.original+'"><figcaption>до'+(i.kind==='product-replaced'?' · продукт':'')+'</figcaption></figure><figure><img src="'+i.preview+'"><figcaption>после</figcaption></figure></div>';});h+='</div>';}
-var kept=r.report.images.filter(function(i){return i.kind==='product-kept';});if(kept.length){h+='<div class="alert" style="margin-top:16px">Продуктовые фото оставили без изменений ('+kept.map(function(i){return esc(i.relpath);}).join(', ')+'). Чтобы заменить их на реальный товар — загрузите «Фото оффера» и запустите заново.</div>';}}
+var kept=r.report.images.filter(function(i){return i.kind==='product-kept'||i.kind==='left-no-offer-photo'||i.kind==='left-composite-failed'||i.kind==='left-composite-unavailable';});if(kept.length){h+='<div class="alert" style="margin-top:16px">Продуктовые фото оставили без изменений ('+kept.map(function(i){return esc(i.relpath);}).join(', ')+'). Чтобы заменить их на реальный товар — загрузите «Фото оффера» и запустите заново.</div>';}}
 h+='</div>';resEl.innerHTML=h;}
 function esc(s){return String(s).replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c];});}
 var es=new EventSource('/events/'+JOB);
-es.onmessage=function(e){var ev=JSON.parse(e.data);if(ev.type==='status'){setStatus(ev.status);}else{line(ev);}if(ev.type==='done'&&ev.result){setStatus('done');showResult(ev.result);es.close();}if(ev.type==='error'){setStatus('error');es.close();}};
+es.onmessage=function(e){var ev=JSON.parse(e.data);if(ev.type==='status'){setStatus(ev.status);}else{line(ev);}if(ev.type==='done'&&ev.result){setStatus(ev.result.signoff&&ev.result.signoff.verdict==='review'?'review':'done');showResult(ev.result);es.close();}if(ev.type==='error'){setStatus('error');es.close();}};
 es.onerror=function(){};
 </script>`, { home: false });
 }

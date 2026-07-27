@@ -11,11 +11,17 @@ const pipeline = require('./pipeline');
 const settings = require('./settings');
 const { stripPhpSafe } = require('./extract/mask');
 const { defaultsFor } = require('./util/lang');
+const { parseUploadParams } = require('./uploadParams');
 
 const app = express();
 app.disable('x-powered-by');
 app.use(cookieParser(cfg.sessionSecret));
 app.use(express.urlencoded({ extended: true }));
+app.use(express.static(path.join(__dirname, 'public'), {
+  fallthrough: true,
+  maxAge: '1d',
+  immutable: false,
+}));
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: cfg.maxUploadMb * 1024 * 1024 } });
 
@@ -108,19 +114,7 @@ app.post('/upload', requireAuth, uploadFields, (req, res) => {
   if (!settings.hasKieKey()) return res.redirect('/settings?nokey=1');
   const archive = req.files && req.files.archive && req.files.archive[0];
   if (!archive) return res.status(400).send('Нет файла архива');
-  const b = req.body || {};
-  const params = {
-    country: (b.country || '').trim(),
-    language: (b.language || '').trim(),
-    script: (b.script || '').trim(),
-    currency: (b.currency || '').trim(),
-    offerName: (b.offerName || '').trim(),
-    newPrice: (b.newPrice || '').trim(),
-    oldPrice: (b.oldPrice || '').trim(),
-    discount: (b.discount || '').trim(),
-    translateImages: b.translateImages != null,
-    formKit: (b.formKitToggle != null && b.formKit ? String(b.formKit).trim() : '')
-  };
+  const params = parseUploadParams(req.body);
   const job = jobsStore.createJob(params);
   const jd = jobsStore.jobDir(job.id);
   fs.writeFileSync(path.join(jd, 'upload.zip'), archive.buffer);
@@ -151,7 +145,9 @@ app.get('/events/:id', requireAuth, (req, res) => {
   res.flushHeaders();
   const send = (ev) => res.write('data: ' + JSON.stringify(ev) + '\n\n');
   for (const ev of job.events) send(ev);                       // replay history
-  if (job.status === 'done' && job.result) send({ type: 'done', msg: 'Готово', result: job.result });
+  if ((job.status === 'done' || job.status === 'review') && job.result) {
+    send({ type: 'done', msg: job.status === 'review' ? 'Нужна проверка' : 'Готово', result: job.result });
+  }
   const unsub = jobsStore.subscribe(job.id, send);
   const hb = setInterval(() => res.write(': hb\n\n'), 20000);
   req.on('close', () => { clearInterval(hb); unsub(); });

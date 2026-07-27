@@ -4,6 +4,8 @@
 // result back to the ORIGINAL pixel dimensions and format so layout never shifts.
 const sharp = require('sharp');
 const { langDirective } = require('../util/lang');
+const { formFactorDirective } = require('../formfactor');
+const { normalizeImageAnalysis } = require('../imageAnalysis');
 const cfg = require('../config');
 const kie = require('../kie');
 
@@ -26,6 +28,7 @@ async function analyzeImage(buffer, mime, params) {
 
   const prompt =
 `Classify this image from a product landing page (being localized to ${langDirective(params)} for ${params.country}; new product name "${params.offerName}").
+${params.offerForm ? `The buyer requested product form factor "${params.offerForm}". Identify old form-factor words in textItems, but classify the actual pictured package by what is visibly present.` : ''}
 Return STRICT JSON:
 {"category":"product_hero|lifestyle|text_graphic|leave","hasText":true/false,"textItems":["readable words/phrases, verbatim"],"brandOnImage":true/false,"note":"short"}
 - category:
@@ -40,16 +43,29 @@ Return ONLY the JSON.`;
     { type: 'text', text: prompt },
     { type: 'image', source: { type: 'base64', media_type: visMime, data: visBuf.toString('base64') } }
   ];
-  const { obj } = await kie.claudeJson({ messages: [{ role: 'user', content }], maxTokens: 700, temperature: 0 });
-  if (!obj || typeof obj !== 'object') return { category: 'leave', hasText: false, textItems: [], brandOnImage: false };
-  const cat = ['product_hero', 'lifestyle', 'text_graphic', 'leave'].includes(obj.category) ? obj.category : 'leave';
-  return {
-    category: cat,
-    hasText: !!obj.hasText,
-    textItems: Array.isArray(obj.textItems) ? obj.textItems : [],
-    brandOnImage: !!obj.brandOnImage,
-    note: obj.note || ''
-  };
+  let obj = null;
+  let lastError = null;
+  const models = [...new Set([cfg.kie.claudeModel, cfg.kie.claudeStrongModel].filter(Boolean))];
+  for (const model of models) {
+    try {
+      const result = await kie.claudeJson({
+        messages: [{ role: 'user', content }],
+        maxTokens: 700,
+        temperature: 0,
+        model,
+      });
+      const normalized = normalizeImageAnalysis(result.obj);
+      if (normalized) {
+        obj = normalized;
+        break;
+      }
+      lastError = new Error(`vision model ${model} returned invalid analysis JSON`);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (!obj) throw lastError || new Error('image analysis returned no JSON');
+  return obj;
 }
 
 // ---- Edit text/brand on an image, keep everything else. ----
@@ -69,11 +85,13 @@ async function editImage(buffer, fileName, mime, analysis, params, brief, opts =
   // "product_hero" because the product is prominent, so the pipeline passes an
   // explicit isReviewImg flag.
   const composite = !!opts.offerRefUrl && (analysis.category === 'lifestyle' || !!opts.isReviewImg);
+  const formInstruction = formFactorDirective(params, brief);
   let instruction, inputUrls;
   if (composite) {
     instruction =
 `The FIRST image is a real photo showing a product. Replace the product/package shown in the FIRST image with the product from the SECOND image — match the SECOND image's packaging shape, colour, label and brand name "${params.offerName}". ` +
 `Keep the person, hands, pose, facial expression, background, lighting, framing and composition of the FIRST image EXACTLY as they are — change ONLY the product package. ` +
+`The SECOND image is the visual source of truth; ${formInstruction ? formInstruction + ' Do not invent a different package or dosage.' : ''} ` +
 `Any other visible text must be in ${langDirective(params)}. Keep it photorealistic; do not change the image dimensions.`;
     inputUrls = [url, opts.offerRefUrl];
   } else {
@@ -83,6 +101,7 @@ async function editImage(buffer, fileName, mime, analysis, params, brief, opts =
 `This is a product marketing image. Rewrite ONLY the text on it, keeping the exact same layout, fonts, sizes, colors, background, product shape and composition. ` +
 keepScene +
 `Translate every visible word into ${langDirective(params)} (write the text specifically in ${langDirective(params)} — do not use any other local/ethnic language). ` +
+`${formInstruction ? formInstruction + ' Apply this to visible TEXT only; do not morph or invent product packaging without an uploaded offer reference. ' : ''}` +
 `IMPORTANT: any product or brand name shown anywhere (on the packaging, bottle, box, label) must be REPLACED with the brand name "${params.offerName}" — do not keep the original brand name. ` +
 (brief && brief.sourceOfferNames && brief.sourceOfferNames.length ? `The old brand names to replace are: ${JSON.stringify(brief.sourceOfferNames).slice(0, 200)}. ` : '') +
 `Do not add, remove or move any graphic element. Do not change the image dimensions or crop. Keep it photorealistic and clean. ` +

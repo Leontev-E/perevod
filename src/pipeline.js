@@ -18,6 +18,14 @@ const controller = require('./agents/controller');
 const imageAgent = require('./agents/imageAgent');
 const lessons = require('./lessons');
 const { injectFormKit } = require('./formkits/inject');
+const {
+  resolveFormFactorConsistency,
+  verifyFormFactor,
+  verifyRawFormFactorFiles,
+  mergePostflightFormReport,
+  hasFormFactorSignal,
+  enforceFormFactorSignoff,
+} = require('./formfactor');
 
 function log(id, type, msg, extra) { jobsStore.emit(id, Object.assign({ type, msg }, extra)); }
 
@@ -83,7 +91,8 @@ async function runJob(job) {
       // Keep files even with 0 translatable units IF they may need promo/geo edits
       // (e.g. doors.js holds only `discount="99%"`; a php form with only a country
       // <select>). Skip truly irrelevant zero-unit files to save work.
-      const needsPost = /\d\s*%|discount|sale|скидк|rabat|price|цена|initialCountry|country|phone|тел/i.test(read.text);
+      const needsPost = /\d\s*%|discount|sale|скидк|rabat|price|цена|initialCountry|country|phone|тел/i.test(read.text)
+        || (!!job.params.offerForm && hasFormFactorSignal(read.text));
       if (nUnits === 0 && !needsPost) continue;
       const units = (proc.units || []).map(u => {
         const gid = 'g' + (gidCounter++);
@@ -112,6 +121,10 @@ async function runJob(job) {
     if (!brief.localeRules.phonePrefix) brief.localeRules.phonePrefix = dialCode(job.params.country);
     if (brief.sourceLanguageGuess) log(id, 'progress', `Исходный язык (оценка): ${brief.sourceLanguageGuess}`);
     if (brief.sourceOfferNames && brief.sourceOfferNames.length) log(id, 'progress', `Имя оффера в источнике: ${brief.sourceOfferNames.join(', ')} → ${job.params.offerName}`);
+    if (brief.formFactor && brief.formFactor.enabled) {
+      const sourceForms = brief.formFactor.sourceProductForms || [];
+      log(id, 'progress', `Форм-фактор: ${sourceForms.length ? sourceForms.join(', ') : 'исходный определён по контексту'} → ${brief.formFactor.targetProductForm || job.params.offerForm}`);
+    }
     log(id, 'progress', `Режим цены: ${pricingMode === 'free' ? 'БЕСПЛАТНО' : 'скидка'} · гео: ${brief.localeRules.countryNativeName || job.params.country}, тел ${brief.localeRules.phonePrefix || ''}`);
     if (brief.notes) log(id, 'progress', `Заметки к переводу: ${brief.notes}`);
     job.brief = brief;
@@ -165,6 +178,30 @@ async function runJob(job) {
       }
     }
 
+    // Context-sensitive form-factor QA. The deterministic detector finds source
+    // and target-language residue of the OLD form; the controller then rewrites
+    // only product-context fragments and explicitly ignores unrelated lexical
+    // matches. This mutates translations before any file is serialized.
+    report.formFactor = await resolveFormFactorConsistency(
+      allUnits,
+      translations,
+      brief,
+      job.params,
+      fragments => controller.repairFormFactorFragments(fragments, job.params, brief),
+    );
+    if (report.formFactor.enabled) {
+      const ff = report.formFactor;
+      if (ff.initialViolations) log(id, 'progress', `Форм-фактор: проверено ${ff.checked}, исправлено ${ff.corrected}, нерелевантных совпадений ${ff.ignored}`);
+      if (ff.unresolved) {
+        log(id, 'warn', `Форм-фактор: осталось сомнительных фрагментов ${ff.unresolved} — отмечено в отчёте`);
+        try {
+          lessons.add('text', `A past localization left ${ff.unresolved} unresolved old product-form reference(s) after changing the offer form to "${ff.target}". Always rewrite product form, administration wording, and package units consistently; never invent dosage.`);
+        } catch { /* never fail the job for a lesson write */ }
+      } else {
+        log(id, 'progress', `Форм-фактор: согласованность подтверждена (${ff.target})`);
+      }
+    }
+
     // free-mode: kill leftover "with a discount" wording (contradicts a free offer)
     if (pricingMode === 'free') {
       const lr = brief.localeRules || {};
@@ -189,6 +226,34 @@ async function runJob(job) {
       await applyAndVerifyFile(id, pf, translations, job.params, brief, backupDir, siteRoot, report);
     })));
 
+    // Re-open the files after polish, JS promo and geo passes. Those downstream
+    // agents run after the first terminology QA and can accidentally reintroduce
+    // the old form. This pass repairs safe fragments, applies the normal
+    // structure gate again, then scans the actual bytes that will be zipped.
+    if (job.params.offerForm) {
+      report.formFactor = await finalFormFactorPass(
+        id,
+        perFile,
+        job.params,
+        brief,
+        backupDir,
+        report.formFactor,
+        siteRoot,
+      );
+      const ff = report.formFactor;
+      if (ff.postflightCorrected) {
+        log(id, 'progress', `Форм-фактор, финальная проверка: исправлено ещё ${ff.postflightCorrected}`);
+      }
+      if (ff.postflightStructureRejected) {
+        log(id, 'warn', `Форм-фактор: ${ff.postflightStructureRejected} финальных правок отклонено защитой структуры`);
+      }
+      if (ff.unresolved) {
+        log(id, 'warn', `Форм-фактор, финальная проверка: осталось ${ff.unresolved} совпадений — архив помечен для проверки`);
+      } else if (!ff.artifactUnavailable) {
+        log(id, 'progress', `Форм-фактор, финальная проверка: чисто (${ff.postflightChecked || 0} фрагментов)`);
+      }
+    }
+
     // ---- 6. images (Claude vision -> GPT Image 2 -> resize guard) ----
     // Only touch images actually referenced by the site (html/php/js/json/css),
     // so we don't spend credits on orphan export artifacts (e.g. _preview.png).
@@ -208,11 +273,23 @@ async function runJob(job) {
     // in place). Filename heuristics miss numeric names like 108.jpg.
     const reviewImages = collectReviewImages(all, siteRoot);
     if (offerPhotos.length) log(id, 'progress', `Загружено фото оффера: ${offerPhotos.length} — продуктовые изображения будут заменены`);
+    let imageQa = { unverified: [] };
     if (job.params.translateImages !== false && imagesToDo.length) {
       log(id, 'step', 'Переводим и подгоняем картинки…');
-      await processImages(id, imagesToDo, siteRoot, backupDir, job.params, brief, report, offerPhotos, reviewImages);
+      imageQa = await processImages(id, imagesToDo, siteRoot, backupDir, job.params, brief, report, offerPhotos, reviewImages);
     } else {
       log(id, 'progress', 'Картинки пропущены (отключено).');
+      if (job.params.offerForm && imagesToDo.length) {
+        imageQa.unverified = imagesToDo.map(image => ({
+          relpath: image.relpath,
+          reason: 'image translation disabled',
+        }));
+      }
+    }
+    if (job.params.offerForm && report.formFactor && report.formFactor.enabled && imageQa.unverified.length) {
+      report.formFactor.imageUnverified = imageQa.unverified.length;
+      report.formFactor.imageUnverifiedItems = imageQa.unverified.slice(0, 100);
+      log(id, 'warn', `Форм-фактор на изображениях: ${imageQa.unverified.length} файлов требуют проверки в превью`);
     }
 
     // ---- 6.5 render-reviewer: browser-based regression check (orchestrator helper) ----
@@ -287,9 +364,11 @@ async function runJob(job) {
       files: report.files.map(f => ({ f: f.relpath, changed: f.changed, rolledBack: f.rolledBack, structure: f.structureOk, verdict: f.controllerVerdict })),
       images: report.images.map(i => ({ f: i.relpath, changed: i.changed })),
       missing: missing.length,
-      consistency: report.consistency || null
+      consistency: report.consistency || null,
+      formFactor: report.formFactor || null
     };
-    const signoff = await controller.finalSignoff(summary);
+    let signoff = await controller.finalSignoff(summary);
+    signoff = enforceFormFactorSignoff(signoff, report.formFactor);
 
     report.totals = {
       textFiles: perFile.length,
@@ -304,8 +383,9 @@ async function runJob(job) {
       preview: `/preview/${id}/`,
       report, signoff
     };
-    jobsStore.setStatus(id, 'done', { statusMsg: signoff.message || 'Готово' });
-    log(id, 'done', 'Готово! Архив собран.', { result: job.result });
+    const finalStatus = signoff.verdict === 'review' ? 'review' : 'done';
+    jobsStore.setStatus(id, finalStatus, { statusMsg: signoff.message || (finalStatus === 'review' ? 'Нужна проверка' : 'Готово') });
+    log(id, 'done', finalStatus === 'review' ? 'Архив собран — перед публикацией нужна проверка.' : 'Готово! Архив собран.', { result: job.result });
     jobsStore.persist(job);
   } catch (e) {
     job.error = String(e && e.stack || e);
@@ -313,6 +393,104 @@ async function runJob(job) {
     log(id, 'error', 'Ошибка: ' + (e && e.message || e));
     jobsStore.persist(job);
   }
+}
+
+function collectFinalFormFactorState(perFile, params) {
+  const units = [];
+  const translations = {};
+  const states = [];
+  let counter = 0;
+
+  for (const pf of perFile || []) {
+    let read;
+    let processor;
+    try {
+      read = files.readTextFile(pf.abspath);
+      processor = makeFileProcessor(pf.relpath, read.text);
+    } catch {
+      continue;
+    }
+    if (!processor) continue;
+    const local = [];
+    for (const unit of processor.units || []) {
+      const gid = `ff_final_${counter++}`;
+      const item = {
+        gid,
+        id: unit.id,
+        text: unit.text,
+        ctx: unit.ctx,
+        kind: unit.kind,
+        relpath: pf.relpath,
+      };
+      local.push(item);
+      units.push(item);
+      translations[gid] = unit.text;
+    }
+    states.push({ pf, read, processor, units: local });
+  }
+  return { units, translations, states };
+}
+
+async function finalFormFactorPass(id, perFile, params, brief, backupDir, previousReport, siteRoot) {
+  const state = collectFinalFormFactorState(perFile, params);
+  const repaired = await resolveFormFactorConsistency(
+    state.units,
+    state.translations,
+    brief,
+    params,
+    fragments => controller.repairFormFactorFragments(fragments, params, brief),
+  );
+  let corrected = 0;
+  let structureRejected = 0;
+
+  for (const fileState of state.states) {
+    const map = {};
+    let changed = 0;
+    for (const unit of fileState.units) {
+      if (unit.id == null) continue;
+      const value = state.translations[unit.gid];
+      if (typeof value === 'string' && value !== unit.text) {
+        map[unit.id] = value;
+        changed++;
+      }
+    }
+    if (!changed) continue;
+
+    let applied;
+    try { applied = fileState.processor.apply(map); } catch {
+      structureRejected += changed;
+      continue;
+    }
+    const type = fileState.processor.type;
+    if ((type === 'html' || type === 'php') &&
+        !compareStructure(fileState.read.text, applied.content, type).ok) {
+      structureRejected += changed;
+      continue;
+    }
+    backupFile(fileState.pf.abspath, fileState.pf.relpath, backupDir);
+    files.writeTextFile(fileState.pf.abspath, applied.content, fileState.read.enc);
+    corrected += changed;
+  }
+
+  // A fresh extraction makes this independent from both the repair model's
+  // "ignored" list and the in-memory text used before serialization.
+  const rawFiles = {};
+  const rawCandidates = files.walkFiles(siteRoot).filter(file => {
+    if (files.isExcludedFile(file.relpath)) return false;
+    return ['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json', '.css'].includes(path.extname(file.relpath).toLowerCase());
+  });
+  for (const file of rawCandidates) {
+    try { rawFiles[file.relpath] = files.readTextFile(file.abspath).text; } catch { /* reported elsewhere */ }
+  }
+  const scan = verifyRawFormFactorFiles(rawFiles, brief, params);
+  const visibleState = collectFinalFormFactorState(perFile, params);
+  const visibleScan = verifyFormFactor(visibleState.translations, brief, params);
+  scan.targetMentions = visibleScan.targetMentions;
+  scan.targetMissing = visibleScan.targetMissing;
+  const merged = mergePostflightFormReport(previousReport, scan, { corrected, structureRejected });
+  merged.postflightRejectedUnsafe = repaired.rejectedUnsafe || 0;
+  merged.postflightSkippedTooLarge = repaired.skippedTooLarge || 0;
+  return merged;
 }
 
 async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir, siteRoot, report) {
@@ -459,8 +637,12 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
 
   const limit = pLimit(cfg.imageConcurrency);
   let edited = 0, analyzed = 0, skipped = 0, replaced = 0, left = 0;
+  const unverified = new Map();
   const hasOfferPhoto = offerPhotos && offerPhotos.length > 0;
   const groupList = [...groups.values()];
+  const markUnverified = (relpath, reason) => {
+    if (params.offerForm && relpath) unverified.set(relpath, { relpath, reason });
+  };
 
   // Upload the buyer's offer photo once so lifestyle/review photos can have the
   // NEW offer package composited into the living scene (not just relabeled).
@@ -486,7 +668,11 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     // The hard cap covers BOTH edited and replaced images, so an offer with many
     // product_hero slots can't burn unlimited credits. analyzed/left/skipped are
     // not billed AI edits, so they don't count toward the cap.
-    if ((edited + replaced) >= cfg.maxImages) { skipped++; return; }
+    if ((edited + replaced) >= cfg.maxImages) {
+      skipped++;
+      markUnverified(grp[0] && grp[0].relpath, 'image edit limit reached before analysis');
+      return;
+    }
     // pick primary raster to analyze/edit
     const order = { '.png': 0, '.jpg': 1, '.jpeg': 1, '.webp': 2 };
     grp.sort((a, b) => (order[a.ext] ?? 9) - (order[b.ext] ?? 9));
@@ -502,7 +688,12 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
 
     let analysis;
     try { analysis = await imageAgent.analyzeImage(buf, mime, params); analyzed++; }
-    catch (e) { log(id, 'warn', `Анализ ${primary.relpath}: ${e.message}`); return; }
+    catch (e) {
+      log(id, 'warn', `Анализ ${primary.relpath}: ${e.message}`);
+      markUnverified(primary.relpath, 'vision analysis failed');
+      report.images.push({ relpath: primary.relpath, changed: false, kind: 'analysis-failed', reason: e.message });
+      return;
+    }
 
     const rec = { relpath: primary.relpath, changed: false, reason: analysis.note || '', category: analysis.category };
     const hasWords = (analysis.textItems || []).some(t => /\p{L}{2,}/u.test(String(t)));
@@ -515,6 +706,19 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     const isReviewImg = /otz|otziv|otzyv|review|testimon|feedback|foto|photo\d/i.test(primary.relpath)
       || reviewSet.has(relPosix)
       || reviewSet.has(path.basename(relPosix));
+    const needsComposite = hasOfferPhoto && (analysis.category === 'lifestyle' || isReviewImg);
+
+    // A review/lifestyle package must be replaced from the actual offer
+    // reference. If that reference upload failed, preserve the photo and request
+    // review instead of relabelling the old package with the new brand/form.
+    if (needsComposite && !offerRefUrl) {
+      left++;
+      rec.kind = 'left-composite-unavailable';
+      rec.reason = 'offer reference upload unavailable';
+      markUnverified(primary.relpath, rec.reason);
+      report.images.push(rec);
+      return;
+    }
 
     // product_hero (clean isolated product shot): replace with the buyer's real
     // offer photo when provided — the only case where flat replacement is right.
@@ -527,7 +731,11 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
         rec.original = `/original/${id}/${primary.relpath}`;
         replaced++;
         log(id, 'image', `✓ ${primary.relpath}: главный продукт заменён на фото оффера`);
-      } catch (e) { log(id, 'warn', `Замена продукта ${primary.relpath}: ${e.message}`); rec.reason = 'replace failed: ' + e.message; }
+      } catch (e) {
+        log(id, 'warn', `Замена продукта ${primary.relpath}: ${e.message}`);
+        rec.reason = 'replace failed: ' + e.message;
+        markUnverified(primary.relpath, 'offer package replacement failed');
+      }
       report.images.push(rec);
       return;
     }
@@ -542,6 +750,7 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     // images pass through untouched.
     if (!hasOfferPhoto && (analysis.category === 'product_hero' || analysis.category === 'lifestyle')) {
       left++; rec.kind = 'left-no-offer-photo';
+      markUnverified(primary.relpath, 'old product package remains because no offer photo was supplied');
       log(id, 'image', `↩ ${primary.relpath} (${analysis.category}): пропущено — нет фото оффера, продукт оставлен как есть`);
       report.images.push(rec);
       return;
@@ -558,14 +767,22 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     // it. Product shots and review photos are handled by replace/composite above.
     if (isDesignBanner(relPosix, dims) && analysis.category !== 'product_hero' && !isReviewImg) {
       left++; rec.kind = 'left-design-banner';
+      if (hasFormFactorSignal((analysis.textItems || []).join(' '))) {
+        markUnverified(primary.relpath, 'design banner with product-form wording was preserved');
+      }
       log(id, 'image', `↩ ${primary.relpath}: дизайн-баннер (шапка/подвал) — сохранён как есть, чтобы не уплостить дизайн`);
       report.images.push(rec);
       return;
     }
-    if ((edited + replaced) >= cfg.maxImages) { skipped++; report.images.push(rec); return; }
+    if ((edited + replaced) >= cfg.maxImages) {
+      skipped++;
+      markUnverified(primary.relpath, 'image edit limit reached');
+      report.images.push(rec);
+      return;
+    }
 
     try {
-      const willComposite = !!offerRefUrl && (analysis.category === 'lifestyle' || isReviewImg);
+      const willComposite = needsComposite && !!offerRefUrl;
       const what = willComposite ? 'живое/отзыв: подставляем новый оффер в сцену' : (analysis.brandOnImage ? 'текст+бренд' : 'перевод текста');
       log(id, 'image', `Картинка ${primary.relpath} (${analysis.category}): ${what}…`);
       const res = await imageAgent.editImage(buf, path.basename(primary.relpath), mime, analysis, params, brief, { offerRefUrl, isReviewImg });
@@ -574,6 +791,7 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
         // Composite could not be produced — the review/lifestyle photo was LEFT as
         // is (NEVER relabeled to the old product with the new name — that was the bug).
         left++; rec.kind = 'left-composite-failed'; rec.reason = res.via;
+        markUnverified(primary.relpath, 'offer package composite failed');
         log(id, 'image', `↩ ${primary.relpath}: композит нового оффера не удался — фото оставлено как есть (без релейбла старого продукта)`);
         report.images.push(rec);
         return;
@@ -587,11 +805,13 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     } catch (e) {
       log(id, 'warn', `Правка ${primary.relpath}: ${e.message}`);
       rec.reason = 'edit failed: ' + e.message;
+      markUnverified(primary.relpath, 'image form-factor edit failed');
     }
     report.images.push(rec);
   })));
 
   log(id, 'progress', `Картинки: проанализировано ${analyzed}, отредактировано ${edited}, продукт заменён на фото оффера ${replaced}, оставлено без изменений ${left}, пропущено ${skipped}. Кредиты kie.ai: ~${report.credits.toFixed(1)}`);
+  return { unverified: [...unverified.values()] };
 }
 
 const REF_SCAN_EXT = new Set(['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json', '.css']);

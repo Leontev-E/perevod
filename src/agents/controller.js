@@ -8,6 +8,12 @@
 const kie = require('../kie');
 const cfg = require('../config');
 const { langDirective } = require('../util/lang');
+const {
+  normalizeFormArtifact,
+  formFactorDirective,
+  isFormArtifactCompatible,
+  formTargetsAgree,
+} = require('../formfactor');
 
 const REFUSAL_RE = /(\bI (can'?t|cannot|won'?t|will not|am not able|'m not able)\b|\bI'?m sorry\b|\bas an AI\b|я не (буду|стану|могу)[^.]{0,20}(перевод|переводить|помога|помочь)|(системн|вложенн|встроенн)\w*\s+инструкц|prompt\s*injection)/i;
 
@@ -26,6 +32,121 @@ async function getLocaleRules(params) {
 {"countryNativeName":"name of ${params.country} written in ${langDirective(params)}","phonePrefix":"intl dialing code e.g. +7","phoneExample":"typical local phone format","cityExamples":["6 real cities of ${params.country}"],"nameExamples":["8 first names/surnames common in ${params.country}"],"currencyFormat":"how ${params.currency} prices are written in ${params.country}","freeWord":"the word for FREE (of charge) in ${langDirective(params)}, lowercase","discountPhrases":["3-5 common phrases in ${langDirective(params)} meaning 'with a discount' / 'at a discount' / 'discounted' as used on buttons and labels, lowercase"]}`;
   const { obj } = await kie.orchestrateJson({ instructions: 'You are a geography/locale facts function. Reply strict JSON only.', input, effort: 'low' });
   return (obj && typeof obj === 'object') ? obj : {};
+}
+
+const FORM_FACTOR_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'sourceProductForms',
+    'oldFormTargetVariants',
+    'sourceUsagePhrases',
+    'sourcePackagePhrases',
+    'targetProductForm',
+    'targetProductFormVariants',
+    'usageGuidance',
+    'packageGuidance',
+  ],
+  properties: {
+    sourceProductForms: { type: 'array', items: { type: 'string' } },
+    oldFormTargetVariants: { type: 'array', items: { type: 'string' } },
+    sourceUsagePhrases: { type: 'array', items: { type: 'string' } },
+    sourcePackagePhrases: { type: 'array', items: { type: 'string' } },
+    targetProductForm: { type: 'string' },
+    targetProductFormVariants: { type: 'array', items: { type: 'string' } },
+    usageGuidance: { type: 'string' },
+    packageGuidance: { type: 'string' },
+  },
+};
+
+const FORM_FACTOR_SIGNAL_RE = /(capsul|kapsu|капсул|table(?:t|tk)|таблет|gel\b|gelu|gelis|gél|гел[ьяе]|cream|crème|crema|krem|крем|ointment|maść|mazilo|маз[ьи]|suppos|č[ií]pek|свеч|sachet|saszet|саше|powder|proszek|порош|drops?|kropl|капл|spray|спре|syrup|sirop|сироп|patch|plaster|пластыр|herbal tea|чай|збір|сбор)/iu;
+
+function formFactorFragments(texts) {
+  const all = uniqueFragments(texts).filter(s => s.length <= 700);
+  const matched = all.filter(s => FORM_FACTOR_SIGNAL_RE.test(s));
+  const ordered = [...matched, ...all.slice(0, 80)];
+  const seen = new Set(); const out = []; let chars = 0;
+  for (const s of ordered) {
+    const key = s.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    if (chars + s.length > 100000) break;
+    seen.add(key); out.push(s); chars += s.length + 4;
+  }
+  return out;
+}
+
+async function getFormFactorArtifact(params, allUnitTexts, sourceOfferNames) {
+  if (!String(params && params.offerForm || '').trim()) return { enabled: false };
+  const fragments = formFactorFragments(allUnitTexts);
+  let primaryObj = null;
+  const messages = [{ role: 'user', content:
+`Analyze product-form wording in these fragments from ONE existing product landing page.
+The advertised product's old brand may be ${JSON.stringify(sourceOfferNames || [])}.
+The buyer requires the localized product form factor "${params.offerForm}" in ${langDirective(params)} for ${params.country}.
+
+Return via the tool:
+- sourceProductForms: exact source-language nouns/inflections that describe the ADVERTISED PRODUCT'S physical form only.
+- oldFormTargetVariants: natural ${langDirective(params)} translations/inflections of the OLD product form, so QA can catch it even after ordinary translation.
+- sourceUsagePhrases: exact source phrases whose administration method becomes incompatible with the requested form.
+- sourcePackagePhrases: exact source phrases with incompatible product counts/package units.
+- targetProductForm: the natural canonical name for "${params.offerForm}" in ${langDirective(params)}.
+- targetProductFormVariants: useful grammatical forms in ${langDirective(params)} for consistency checking.
+- usageGuidance: one natural target-language neutral instruction equivalent to "use according to the supplied instructions".
+- packageGuidance: one natural target-language neutral package reference.
+
+Do not include unrelated uses of matching words (UI tablets, colors, candles, spray effects, food cream). Never invent grams, milliliters, counts, doses, schedules, or medical directions.
+Fragments: ${JSON.stringify(fragments)}` }];
+  try {
+    const { obj, stopReason } = await kie.claudeToolJson({
+      system: ARTIFACT_PERSONA,
+      messages,
+      toolName: 'product_form_context',
+      description: 'Emit product form-factor localization facts.',
+      schema: FORM_FACTOR_SCHEMA,
+      model: cfg.kie.claudeArtifactModel,
+      maxTokens: 4000,
+      temperature: 0,
+      timeoutMs: 180000,
+    });
+    if (stopReason !== 'max_tokens' && obj && typeof obj === 'object') {
+      primaryObj = obj;
+      if (isFormArtifactCompatible(obj, params.offerForm)) {
+        return normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false });
+      }
+    }
+  } catch { /* GPT orchestrator fallback below */ }
+
+  // Tool calls can occasionally end without calling the tool. A second,
+  // independent JSON route keeps terminology analysis available instead of
+  // silently reporting a clean result with empty source terms.
+  try {
+    const { obj, via } = await kie.orchestrateJson({
+      instructions: 'You are a neutral terminology-extraction function. Return strict JSON only, using exactly the requested keys. Never add dosage, route, frequency, pack size, weight or volume.',
+      input:
+`Extract physical product-form terminology from one existing landing page.
+Buyer target: "${params.offerForm}" in ${langDirective(params)} for ${params.country}.
+Old product brands: ${JSON.stringify(sourceOfferNames || [])}.
+Fragments: ${JSON.stringify(fragments)}
+
+Return exactly:
+{"sourceProductForms":[],"oldFormTargetVariants":[],"sourceUsagePhrases":[],"sourcePackagePhrases":[],"targetProductForm":"","targetProductFormVariants":[],"usageGuidance":"","packageGuidance":""}
+Only include wording that refers to the advertised product. Exclude unrelated UI, colour, food and technical uses.`,
+      effort: 'low',
+    });
+    if (obj && typeof obj === 'object') {
+      if (isFormArtifactCompatible(obj, params.offerForm)) {
+        return normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false });
+      }
+      if (String(via || '').startsWith('gpt') && formTargetsAgree(primaryObj, obj)) {
+        return normalizeFormArtifact(obj, params.offerForm, {
+          artifactUnavailable: false,
+          consensusConfirmed: true,
+        });
+      }
+    }
+  } catch { /* explicit unavailable state below */ }
+
+  return normalizeFormArtifact({}, params.offerForm, { artifactUnavailable: true });
 }
 
 const BRAND_STOP = new Set(['The', 'This', 'That', 'Your', 'Our', 'New', 'Free', 'Best', 'Now', 'Only', 'For', 'And', 'With', 'From', 'Swiss', 'European', 'Europe', 'Made', 'Order', 'Buy', 'Click', 'Here', 'Home', 'Menu', 'More', 'All', 'Yes', 'No', 'Ok']);
@@ -272,6 +393,7 @@ async function buildBrief(params, allUnitTexts, imageNames) {
     let glossary = (artifact.glossary && typeof artifact.glossary === 'object') ? artifact.glossary : {};
     if (!offerNames.length) offerNames = await getSourceOfferNames(sample).catch(() => []);
     if (!Object.keys(glossary).length) glossary = await buildNameGlossary(sample, localeRules, params).catch(() => ({}));
+    const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], offerNames);
     return {
       localeRules,
       sourceOfferNames: offerNames,
@@ -280,6 +402,7 @@ async function buildBrief(params, allUnitTexts, imageNames) {
       terminology: Array.isArray(artifact.terminology) ? artifact.terminology : [],
       tone: artifact.tone || '',
       pricingWording: artifact.pricingWording || '',
+      formFactor,
       notes: '',
       via: 'artifact'
     };
@@ -291,7 +414,8 @@ async function buildBrief(params, allUnitTexts, imageNames) {
     getSourceOfferNames(sample).catch(() => []),
     buildNameGlossary(sample, localeRules, params).catch(() => ({}))
   ]);
-  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], tone: '', pricingWording: '', notes: '', via: 'brief' };
+  const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], sourceOfferNames);
+  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], tone: '', pricingWording: '', formFactor, notes: '', via: 'brief' };
 }
 
 // Collect candidate person-name mentions across the source text. We gather ALL
@@ -376,6 +500,7 @@ async function polishFile(relpath, fragments, params, brief, pricingMode) {
 - If the text is not fully in ${langDirective(params)}, translate it into fluent ${langDirective(params)}.
 - Fix grammar and clearly awkward or robotic wording; keep it concise and natural.
 - ${pricingLine}
+- ${formFactorDirective(params, brief) || 'Preserve the source product form factor.'}
 - Do NOT change meaning, product names, or unrelated numbers. Keep KIEPHP<n>ENDK tokens, {vars}, %s, HTML tags/entities and URLs exactly. Keep similar length.
 Return corrected text ONLY for items you changed.
 
@@ -393,6 +518,40 @@ Return strict JSON: {"improved":{"<id>":"<corrected text>"}}. If all are fine, r
     return { improved: clean };
   } catch (e) {
     return { improved: {}, error: e.message };
+  }
+}
+
+async function repairFormFactorFragments(fragments, params, brief) {
+  const directive = formFactorDirective(params, brief);
+  if (!directive || !fragments.length) return { improved: {}, ignored: [] };
+  const input =
+`Review these already-translated website fragments for product form-factor consistency.
+${directive}
+
+For each item:
+- If the old form wording refers to the advertised product, return a natural corrected full string.
+- If the matching word is unrelated to the advertised product, put its id in "ignored".
+- Preserve placeholders, HTML, URLs, prices, brand names, and all unrelated meaning exactly.
+
+Items: ${JSON.stringify(fragments.slice(0, 120))}
+Return strict JSON {"improved":{"<id>":"<corrected full string>"},"ignored":["<id>"]}.`;
+  try {
+    const { obj } = await kie.orchestrateJson({
+      instructions: 'You are a context-sensitive localization QA function. Return strict JSON only. Never perform blind word replacement.',
+      input,
+      effort: 'low',
+    });
+    const improved = obj && obj.improved && typeof obj.improved === 'object' ? obj.improved : {};
+    const ignored = obj && Array.isArray(obj.ignored) ? obj.ignored.map(String) : [];
+    const validIds = new Set(fragments.map(f => f.id));
+    const clean = {};
+    for (const id of Object.keys(improved)) {
+      const value = improved[id];
+      if (validIds.has(id) && typeof value === 'string' && value.trim() && !REFUSAL_RE.test(value)) clean[id] = value;
+    }
+    return { improved: clean, ignored: ignored.filter(id => validIds.has(id)) };
+  } catch (e) {
+    return { improved: {}, ignored: [], error: e.message };
   }
 }
 
@@ -421,6 +580,7 @@ async function finalSignoff(summary) {
     // Consistency invariants (TM integrity + residual brand/name leaks). Non-zero
     // tmViolations/offerLeaks/glossaryResidue is worth a human double-check.
     consistency: summary.consistency || null,
+    formFactor: summary.formFactor || null,
     filesNeedingAttention: interesting,
     changedImages: changedImages
   };
@@ -434,4 +594,4 @@ Return strict JSON: { "verdict": "ok" | "review", "message": "..." }`;
   } catch { return { verdict: 'ok', message: '' }; }
 }
 
-module.exports = { buildBrief, buildSiteArtifact, polishFile, finalSignoff };
+module.exports = { buildBrief, buildSiteArtifact, polishFile, repairFormFactorFragments, finalSignoff, getFormFactorArtifact };

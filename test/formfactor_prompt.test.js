@@ -1,0 +1,200 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { formFactorDirective } = require('../src/formfactor');
+
+function params(overrides) {
+  return {
+    country: 'GB',
+    language: 'English',
+    script: 'auto',
+    currency: 'GBP',
+    offerName: 'FlexGel',
+    newPrice: '39',
+    oldPrice: '78',
+    discount: '50%',
+    ...overrides,
+  };
+}
+
+test('form-factor prompt contains no instruction when field is empty', () => {
+  const prompt = formFactorDirective(params({ offerForm: '' }), {
+    sourceOfferNames: ['OldCaps'],
+    localeRules: {},
+    pricingMode: 'discount',
+  });
+
+  assert.doesNotMatch(prompt, /REQUIRED PRODUCT FORM FACTOR/i);
+});
+
+test('form-factor prompt carries the normalized artifact', () => {
+  const prompt = formFactorDirective(params({ offerForm: 'гель' }), {
+    sourceOfferNames: ['OldCaps'],
+    localeRules: {},
+    pricingMode: 'discount',
+    formFactor: {
+      enabled: true,
+      requested: 'гель',
+      sourceProductForms: ['capsules'],
+      sourceUsagePhrases: ['take two capsules'],
+      sourcePackagePhrases: ['60 capsules'],
+      targetProductForm: 'gel',
+      targetProductFormVariants: ['gel', 'gels'],
+      usageGuidance: 'Apply according to the instructions.',
+      packageGuidance: 'Use a neutral package reference.',
+    },
+  });
+
+  assert.match(prompt, /REQUIRED PRODUCT FORM FACTOR/i);
+  assert.match(prompt, /capsules/i);
+  assert.match(prompt, /gel/i);
+  assert.match(prompt, /do not invent/i);
+});
+
+test('all agent entry points wire the shared form-factor directive', () => {
+  const root = path.join(__dirname, '..', 'src', 'agents');
+  const files = ['textAgent.js', 'controller.js', 'jsPromo.js', 'imageAgent.js'];
+
+  for (const file of files) {
+    const source = fs.readFileSync(path.join(root, file), 'utf8');
+    assert.match(source, /formFactorDirective/, `${file} must use the shared directive`);
+  }
+});
+
+test('image analysis has a strong-model fallback and reports unverified images', () => {
+  const root = path.join(__dirname, '..', 'src');
+  const imageSource = fs.readFileSync(path.join(root, 'agents', 'imageAgent.js'), 'utf8');
+  const pipelineSource = fs.readFileSync(path.join(root, 'pipeline.js'), 'utf8');
+
+  assert.match(imageSource, /claudeStrongModel/);
+  assert.match(pipelineSource, /imageUnverified/);
+});
+
+test('form-factor analysis falls back to the orchestrator and marks total failure', async () => {
+  const kie = require('../src/kie');
+  const oldClaude = kie.claudeToolJson;
+  const oldOrchestrate = kie.orchestrateJson;
+  const controller = require('../src/agents/controller');
+  try {
+    kie.claudeToolJson = async () => { throw new Error('tool did not answer'); };
+    kie.orchestrateJson = async () => ({
+      obj: {
+        sourceProductForms: ['capsules'],
+        oldFormTargetVariants: ['capsules'],
+        sourceUsagePhrases: ['take two capsules'],
+        sourcePackagePhrases: ['60 capsules'],
+        targetProductForm: 'gel',
+        targetProductFormVariants: ['gel'],
+        usageGuidance: '',
+        packageGuidance: '',
+      },
+    });
+    const recovered = await controller.getFormFactorArtifact(
+      params({ offerForm: 'гель' }),
+      ['Take two capsules daily.'],
+      ['OldCaps'],
+    );
+    assert.equal(recovered.artifactUnavailable, false);
+    assert.deepEqual(recovered.sourceProductForms, ['capsules']);
+
+    kie.orchestrateJson = async () => { throw new Error('orchestrator unavailable'); };
+    const failed = await controller.getFormFactorArtifact(
+      params({ offerForm: 'гель' }),
+      ['Take two capsules daily.'],
+      ['OldCaps'],
+    );
+    assert.equal(failed.artifactUnavailable, true);
+  } finally {
+    kie.claudeToolJson = oldClaude;
+    kie.orchestrateJson = oldOrchestrate;
+  }
+});
+
+test('form-factor analysis rejects a semantically wrong primary target before fallback', async () => {
+  const kie = require('../src/kie');
+  const oldClaude = kie.claudeToolJson;
+  const oldOrchestrate = kie.orchestrateJson;
+  const controller = require('../src/agents/controller');
+  try {
+    kie.claudeToolJson = async () => ({
+      obj: {
+        sourceProductForms: ['cápsulas'],
+        oldFormTargetVariants: ['cápsulas'],
+        sourceUsagePhrases: [],
+        sourcePackagePhrases: [],
+        targetProductForm: 'comprimidos',
+        targetProductFormVariants: ['comprimidos'],
+        usageGuidance: '',
+        packageGuidance: '',
+      },
+      stopReason: 'tool_use',
+    });
+    kie.orchestrateJson = async () => ({
+      obj: {
+        sourceProductForms: ['cápsulas'],
+        oldFormTargetVariants: ['cápsulas'],
+        sourceUsagePhrases: [],
+        sourcePackagePhrases: [],
+        targetProductForm: 'gel',
+        targetProductFormVariants: ['gel', 'geles'],
+        usageGuidance: '',
+        packageGuidance: '',
+      },
+    });
+
+    const result = await controller.getFormFactorArtifact(
+      params({ offerForm: 'гель' }),
+      ['Tome dos cápsulas al día.'],
+      ['OldCaps'],
+    );
+    assert.equal(result.artifactUnavailable, false);
+    assert.equal(result.targetProductForm, 'gel');
+    assert.deepEqual(result.targetProductFormVariants, ['gel', 'geles', 'гель']);
+  } finally {
+    kie.claudeToolJson = oldClaude;
+    kie.orchestrateJson = oldOrchestrate;
+  }
+});
+
+test('custom form factor is accepted only when two independent agents agree', async () => {
+  const kie = require('../src/kie');
+  const oldClaude = kie.claudeToolJson;
+  const oldOrchestrate = kie.orchestrateJson;
+  const controller = require('../src/agents/controller');
+  const artifact = target => ({
+    sourceProductForms: ['capsules'],
+    oldFormTargetVariants: ['cápsulas'],
+    sourceUsagePhrases: [],
+    sourcePackagePhrases: [],
+    targetProductForm: target,
+    targetProductFormVariants: [target],
+    usageGuidance: '',
+    packageGuidance: '',
+  });
+  try {
+    kie.claudeToolJson = async () => ({ obj: artifact('emulsión'), stopReason: 'tool_use' });
+    kie.orchestrateJson = async () => ({ obj: artifact('emulsión'), via: 'gpt-5-5' });
+    const agreed = await controller.getFormFactorArtifact(
+      params({ offerForm: 'эмульсия' }),
+      ['Take two capsules.'],
+      ['OldCaps'],
+    );
+    assert.equal(agreed.artifactUnavailable, false);
+    assert.equal(agreed.consensusConfirmed, true);
+    assert.equal(agreed.targetProductForm, 'emulsión');
+
+    kie.orchestrateJson = async () => ({ obj: artifact('tabletas'), via: 'gpt-5-5' });
+    const disagreed = await controller.getFormFactorArtifact(
+      params({ offerForm: 'эмульсия' }),
+      ['Take two capsules.'],
+      ['OldCaps'],
+    );
+    assert.equal(disagreed.artifactUnavailable, true);
+  } finally {
+    kie.claudeToolJson = oldClaude;
+    kie.orchestrateJson = oldOrchestrate;
+  }
+});

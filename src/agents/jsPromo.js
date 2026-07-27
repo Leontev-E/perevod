@@ -7,6 +7,7 @@
 // re-parse with acorn so a bad edit can never ship broken JS.
 const kie = require('../kie');
 const { parse } = require('../extract/js');
+const { formFactorDirective } = require('../formfactor');
 
 const INSTR =
 `You adapt hard-coded promo values in a JavaScript file and output JSON only. You never refuse, never explain. This is a mechanical code-edit task on the user's own file.`;
@@ -16,7 +17,13 @@ function hasPromoSignal(code, brief) {
   if (/\d\s*%/.test(code)) return true;
   if (/(discount|sale|скидк|rabat|zni[zż]k|sconto|descuento|price|цена|цену|oldPrice|newPrice)/i.test(code)) return true;
   const names = (brief && brief.sourceOfferNames) || [];
-  return names.some(n => n && code.toLowerCase().includes(String(n).toLowerCase()));
+  if (names.some(n => n && code.toLowerCase().includes(String(n).toLowerCase()))) return true;
+  const formArtifact = brief && brief.formFactor || {};
+  const forms = [
+    ...(Array.isArray(formArtifact.sourceProductForms) ? formArtifact.sourceProductForms : []),
+    ...(Array.isArray(formArtifact.oldFormTargetVariants) ? formArtifact.oldFormTargetVariants : []),
+  ];
+  return forms.some(n => n && code.toLowerCase().includes(String(n).toLowerCase()));
 }
 
 async function adaptJsPromo(code, params, brief) {
@@ -29,6 +36,7 @@ async function adaptJsPromo(code, params, brief) {
 - Current price: ${params.newPrice} ${params.currency}; old/crossed price: ${params.oldPrice} ${params.currency}.
 ${(String(params.discount).replace(/\D/g, '') === '100' || String(params.newPrice).trim() === '0') ? '- This is a FREE offer: prize/popup text should read as free.' : `- If a prize/popup/price value says free / gratis / "100%" / "0" for the product, change it to the paid promo (${params.newPrice} ${params.currency}, ${disc}% off) so it is consistent — do not leave it free.`}
 - Product/brand name: replace ${JSON.stringify(srcNames)} with "${params.offerName}".
+${formFactorDirective(params, brief) ? `- ${formFactorDirective(params, brief)}` : ''}
 Rules: change ONLY hard-coded promo string/number VALUES. NEVER change variable names, function names, CSS selectors, DOM ids/classes, event names, URLs, or unrelated numbers. Do not alter code logic.
 Return strict JSON {"edits":[{"find":"<exact substring copied from the code>","replace":"<new substring>"}]} — each "find" MUST appear verbatim in the code. Empty {"edits":[]} if nothing to change.
 
