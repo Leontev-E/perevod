@@ -16,6 +16,7 @@ const { adaptJsPromo } = require('./agents/jsPromo');
 const textAgent = require('./agents/textAgent');
 const controller = require('./agents/controller');
 const imageAgent = require('./agents/imageAgent');
+const { shouldSynthesizeFormPackage } = require('./imageFormPolicy');
 const lessons = require('./lessons');
 const { injectFormKit } = require('./formkits/inject');
 const { enforceGeoConsistency, verifyGeoConsistency, enforceGeoSignoff } = require('./geoConsistency');
@@ -732,6 +733,12 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
       || reviewSet.has(relPosix)
       || reviewSet.has(path.basename(relPosix));
     const needsComposite = hasOfferPhoto && (analysis.category === 'lifestyle' || isReviewImg);
+    const synthesizeFormPackage = shouldSynthesizeFormPackage(
+      hasOfferPhoto,
+      params,
+      analysis,
+      isReviewImg,
+    );
 
     // A review/lifestyle package must be replaced from the actual offer
     // reference. If that reference upload failed, preserve the photo and request
@@ -765,15 +772,12 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
       return;
     }
 
-    // NO offer photo uploaded: never attempt to relabel/redraw a product image.
-    // product_hero (the package/jar itself) and lifestyle (a person holding the
-    // package) both depict the OLD product. GPT Image 2 cannot cleanly rewrite a
-    // brand on a small jar label, so a "relabel" pass leaves a half-changed,
-    // inconsistent brand on the same old package — worse than leaving it alone.
-    // Only pure text graphics (banners, discount %) are translated here. The
-    // right fix is for the buyer to upload the offer photo; without it, product
-    // images pass through untouched.
-    if (!hasOfferPhoto && (analysis.category === 'product_hero' || analysis.category === 'lifestyle')) {
+    // Without a new form-factor request there is no reliable package-shape
+    // target, so preserve product photos when the buyer supplied no reference.
+    // When a new form factor IS requested, synthesize a physically compatible
+    // package below instead of merely relabelling the old jar/blister/box.
+    if (!hasOfferPhoto && !synthesizeFormPackage
+        && (analysis.category === 'product_hero' || analysis.category === 'lifestyle')) {
       left++; rec.kind = 'left-no-offer-photo';
       markUnverified(primary.relpath, 'old product package remains because no offer photo was supplied');
       log(id, 'image', `↩ ${primary.relpath} (${analysis.category}): пропущено — нет фото оффера, продукт оставлен как есть`);
@@ -785,12 +789,15 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     // product shots without an offer photo, labelled diagrams): EDIT in place so
     // the real photo stays alive — never flat-replace. Badges/decor/logos/person-
     // only (no words, no brand) are left untouched.
-    if (!(hasWords || analysis.brandOnImage)) { left++; rec.kind = 'left'; report.images.push(rec); return; }
+    if (!(hasWords || analysis.brandOnImage || synthesizeFormPackage)) {
+      left++; rec.kind = 'left'; report.images.push(rec); return;
+    }
 
     // DESIGN BANNERS (header/footer/hero/banner/cover): AI regeneration flattens
     // their gradients/3D/design, so PRESERVE the original rather than "translate"
     // it. Product shots and review photos are handled by replace/composite above.
-    if (isDesignBanner(relPosix, dims) && analysis.category !== 'product_hero' && !isReviewImg) {
+    if (isDesignBanner(relPosix, dims) && analysis.category !== 'product_hero'
+        && !isReviewImg && !synthesizeFormPackage) {
       left++; rec.kind = 'left-design-banner';
       if (hasFormFactorSignal((analysis.textItems || []).join(' '))) {
         markUnverified(primary.relpath, 'design banner with product-form wording was preserved');
@@ -808,9 +815,21 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
 
     try {
       const willComposite = needsComposite && !!offerRefUrl;
-      const what = willComposite ? 'живое/отзыв: подставляем новый оффер в сцену' : (analysis.brandOnImage ? 'текст+бренд' : 'перевод текста');
+      const what = willComposite
+        ? 'живое/отзыв: подставляем новый оффер в сцену'
+        : (synthesizeFormPackage
+          ? 'перестраиваем физическую упаковку под новый форм-фактор'
+          : (analysis.brandOnImage ? 'текст+бренд' : 'перевод текста'));
       log(id, 'image', `Картинка ${primary.relpath} (${analysis.category}): ${what}…`);
-      const res = await imageAgent.editImage(buf, path.basename(primary.relpath), mime, analysis, params, brief, { offerRefUrl, isReviewImg });
+      const res = await imageAgent.editImage(
+        buf,
+        path.basename(primary.relpath),
+        mime,
+        analysis,
+        params,
+        brief,
+        { offerRefUrl, isReviewImg, synthesizeFormPackage },
+      );
       report.credits += res.credits || 0;
       if (res.unchanged) {
         // Composite could not be produced — the review/lifestyle photo was LEFT as
@@ -822,7 +841,9 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
         return;
       }
       await writeGroup(grp, primary, res.buffer, res.dims);
-      rec.changed = true; rec.kind = 'edited'; rec.via = res.via;
+      rec.changed = true;
+      rec.kind = synthesizeFormPackage ? 'form-package-synthesized' : 'edited';
+      rec.via = res.via;
       rec.preview = `/preview/${id}/${primary.relpath}`;
       rec.original = `/original/${id}/${primary.relpath}`;
       edited++;

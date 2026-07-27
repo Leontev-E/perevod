@@ -5,6 +5,7 @@
 const sharp = require('sharp');
 const { langDirective } = require('../util/lang');
 const { formFactorDirective } = require('../formfactor');
+const { buildPackageSynthesisInstruction } = require('../imageFormPolicy');
 const { normalizeImageAnalysis } = require('../imageAnalysis');
 const cfg = require('../config');
 const kie = require('../kie');
@@ -85,6 +86,7 @@ async function editImage(buffer, fileName, mime, analysis, params, brief, opts =
   // "product_hero" because the product is prominent, so the pipeline passes an
   // explicit isReviewImg flag.
   const composite = !!opts.offerRefUrl && (analysis.category === 'lifestyle' || !!opts.isReviewImg);
+  const synthesizeFormPackage = !!opts.synthesizeFormPackage;
   const formInstruction = formFactorDirective(params, brief);
   let instruction, inputUrls;
   if (composite) {
@@ -94,6 +96,15 @@ async function editImage(buffer, fileName, mime, analysis, params, brief, opts =
 `The SECOND image is the visual source of truth; ${formInstruction ? formInstruction + ' Do not invent a different package or dosage.' : ''} ` +
 `Any other visible text must be in ${langDirective(params)}. Keep it photorealistic; do not change the image dimensions.`;
     inputUrls = [url, opts.offerRefUrl];
+  } else if (synthesizeFormPackage) {
+    instruction =
+buildPackageSynthesisInstruction(params, analysis) + ' ' +
+`Translate every other visible word into ${langDirective(params)}. ` +
+`The package label must use the brand name "${params.offerName}" and must not retain the old brand. ` +
+(brief && brief.sourceOfferNames && brief.sourceOfferNames.length ? `Old brand names to remove: ${JSON.stringify(brief.sourceOfferNames).slice(0, 200)}. ` : '') +
+`Keep the original image dimensions and crop. Keep the result photorealistic and clean. ` +
+(analysis.textItems && analysis.textItems.length ? `Visible source text: ${JSON.stringify(analysis.textItems).slice(0, 500)}.` : '');
+    inputUrls = [url];
   } else {
     const keepScene = analysis.category === 'lifestyle'
       ? `This is a real photo — keep the person, pose, hands, scene, lighting and background EXACTLY; only change the text/label on the product. ` : '';
@@ -109,7 +120,9 @@ keepScene +
     inputUrls = [url];
   }
 
-  let resultBuf, credits = 0, via = composite ? 'gpt-image-2(composite)' : 'gpt-image-2', resultUrl;
+  let resultBuf, credits = 0, via = composite
+    ? 'gpt-image-2(composite)'
+    : (synthesizeFormPackage ? 'gpt-image-2(form-package)' : 'gpt-image-2'), resultUrl;
   try {
     const taskId = await kie.createImageTask({ prompt: instruction, inputUrls, aspectRatio: aspect, resolution: '1K' });
     const r = await kie.pollImageTask(taskId, { timeoutMs: 300000, intervalMs: 4000 });
@@ -126,7 +139,8 @@ keepScene +
     for (const model of cfg.kie.imageFallbacks) {
       try {
         const g = await kie.editImageFallback(model, { prompt: fbPrompt, inputUrls: fbInputs, aspectRatio: aspect });
-        resultUrl = g.url; credits = g.credits || 0; via = composite ? g.via + '(composite)' : g.via;
+        resultUrl = g.url; credits = g.credits || 0;
+        via = composite ? g.via + '(composite)' : (synthesizeFormPackage ? g.via + '(form-package)' : g.via);
         resultBuf = await kie.downloadBuffer(resultUrl); done = true; break;
       } catch (e2) { lastErr = e2; }
     }
