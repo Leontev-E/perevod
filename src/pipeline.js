@@ -264,6 +264,7 @@ async function runJob(job) {
     // Protected API/error/success files stay excluded exactly as in the pipeline.
     const finalRawText = collectRawTextFiles(siteRoot);
     report.geoPostflight = verifyGeoConsistency(finalRawText, brief);
+    report.geoPostflight.artifactUnavailable = !!brief.geoArtifactUnavailable;
     if (report.consistency) report.consistency.geoPostflightResidue = report.geoPostflight.residue;
     if (report.geoPostflight.residue) {
       log(id, 'warn', `GEO, финальная проверка: осталось ${report.geoPostflight.residue} упоминаний исходной страны/города`);

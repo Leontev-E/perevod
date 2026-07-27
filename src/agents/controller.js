@@ -370,6 +370,7 @@ async function buildSiteArtifact(allUnitTexts, localeRules, params) {
   const okParts = (parts || []).filter(Boolean);
   if (!okParts.length) return null;
   const merged = mergeArtifacts(okParts);
+  merged.artifactIncomplete = okParts.length !== shards.length;
   // Backstop: union the deterministic brand candidates (the legacy additive step
   // in getSourceOfferNames) so a distinctive CamelCase/digit brand Opus missed is
   // still caught even in the artifact path.
@@ -392,6 +393,7 @@ async function buildSiteArtifact(allUnitTexts, localeRules, params) {
     terminology: merged.terminology,
     geoReplacements: merged.geoReplacements,
     sourceOfferNames: merged.sourceOfferNames,
+    artifactIncomplete: merged.artifactIncomplete,
     tone: merged.tone,
     pricingWording: merged.pricingWording,
   };
@@ -421,6 +423,10 @@ async function buildBrief(params, allUnitTexts, imageNames) {
       glossary,
       terminology: Array.isArray(artifact.terminology) ? artifact.terminology : [],
       geoReplacements: Array.isArray(artifact.geoReplacements) ? artifact.geoReplacements : [],
+      // A partial shard result may omit the old country/city vocabulary from
+      // the failed shard. Keep translating, but never give that output a green
+      // GEO sign-off.
+      geoArtifactUnavailable: artifact.artifactIncomplete === true,
       tone: artifact.tone || '',
       pricingWording: artifact.pricingWording || '',
       formFactor,
@@ -436,7 +442,7 @@ async function buildBrief(params, allUnitTexts, imageNames) {
     buildNameGlossary(sample, localeRules, params).catch(() => ({}))
   ]);
   const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], sourceOfferNames);
-  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], geoReplacements: [], tone: '', pricingWording: '', formFactor, notes: '', via: 'brief' };
+  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], geoReplacements: [], geoArtifactUnavailable: true, tone: '', pricingWording: '', formFactor, notes: '', via: 'brief' };
 }
 
 // Collect candidate person-name mentions across the source text. We gather ALL

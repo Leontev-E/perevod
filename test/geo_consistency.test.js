@@ -47,4 +47,72 @@ test('residual source GEO cannot receive a clean sign-off', () => {
   assert.equal(blocked.verdict, 'review');
   assert.match(blocked.message, /GEO|гео/i);
   assert.match(blocked.message, /2/);
+
+  const unavailable = geo.enforceGeoSignoff(
+    { verdict: 'ok', message: 'Ready' },
+    { residue: 0, artifactUnavailable: true },
+  );
+  assert.equal(unavailable.verdict, 'review');
+  assert.match(unavailable.message, /анализ|analysis/i);
+});
+
+test('GEO enforcement ignores ambiguous short codes and protected templates', () => {
+  const brief = {
+    geoReplacements: [
+      { source: 'US', target: 'Nigeria' },
+      { source: 'Nigeria', target: 'España' },
+    ],
+  };
+  const translations = {
+    a: 'Contact us today.',
+    b: 'Keep {{ Nigeria }} and https://example.test/Nigeria unchanged.',
+  };
+
+  geo.enforceGeoConsistency(translations, brief);
+  assert.equal(translations.a, 'Contact us today.');
+  assert.equal(translations.b, 'Keep {{ Nigeria }} and https://example.test/Nigeria unchanged.');
+  assert.equal(geo.verifyGeoConsistency(translations, brief).residue, 0);
+  assert.equal(geo.verifyGeoConsistency({ d: 'Ship to US' }, brief).residue, 1);
+});
+
+test('GEO enforcement preserves every supported template token shape', () => {
+  const brief = { geoReplacements: [{ source: 'Nigeria', target: 'Spain' }] };
+  const translations = {
+    a: '__NIGERIA__ {Nigeria} :Nigeria {{ Nigeria }} [[Nigeria]] ${Nigeria}',
+  };
+
+  geo.enforceGeoConsistency(translations, brief);
+  assert.equal(
+    translations.a,
+    '__NIGERIA__ {Nigeria} :Nigeria {{ Nigeria }} [[Nigeria]] ${Nigeria}',
+  );
+  assert.equal(geo.verifyGeoConsistency(translations, brief).residue, 0);
+});
+
+test('raw GEO verifier scans visible and functional HTML attribute values', () => {
+  const brief = { geoReplacements: [{ source: 'Nigeria', target: 'Spain' }] };
+  const html = [
+    '<input placeholder="Delivery in Nigeria" value="Nigeria">',
+    '<img alt="Customers in Nigeria" title="Nigeria">',
+    '<div aria-label="Nigeria" data-country="Nigeria" class="Nigeria-card"></div>',
+    '<button data-city=Nigeria aria-label=Nigeria>Order</button>',
+  ].join('');
+  const result = geo.verifyGeoConsistency({ 'index.html': html }, brief);
+
+  assert.equal(result.residue, 1);
+  assert.deepEqual(result.items[0].matches, ['Nigeria']);
+  assert.match(result.items[0].text, /placeholder|Nigeria/);
+});
+
+test('GEO replacements are one-pass and cannot cascade through another source rule', () => {
+  const brief = {
+    geoReplacements: [
+      { source: 'Nigeria', target: 'Spain' },
+      { source: 'Spain', target: 'Portugal' },
+    ],
+  };
+  const translations = { a: 'Delivery: Nigeria' };
+
+  geo.enforceGeoConsistency(translations, brief);
+  assert.equal(translations.a, 'Delivery: Spain');
 });

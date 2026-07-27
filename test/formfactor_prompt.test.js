@@ -70,6 +70,39 @@ test('whole-site artifact explicitly extracts source GEO replacements', () => {
   assert.match(source, /country names, demonyms and cities/i);
 });
 
+test('whole-site artifact marks a partial shard result as incomplete', async () => {
+  const kie = require('../src/kie');
+  const oldClaude = kie.claudeToolJson;
+  const controller = require('../src/agents/controller');
+  let calls = 0;
+  try {
+    kie.claudeToolJson = async () => {
+      calls++;
+      if (calls === 2) throw new Error('one shard failed');
+      return {
+        stopReason: 'tool_use',
+        obj: {
+          persons: [],
+          sourceOfferNames: ['OldOffer'],
+          terminology: [],
+          geoReplacements: [{ source: 'Nigeria', target: 'Spain' }],
+          tone: '',
+          pricingWording: '',
+        },
+      };
+    };
+    const artifact = await controller.buildSiteArtifact(
+      ['A'.repeat(100000), 'B'.repeat(100000)],
+      {},
+      params({ country: 'Spain', language: 'Spanish' }),
+    );
+    assert.equal(calls, 2);
+    assert.equal(artifact.artifactIncomplete, true);
+  } finally {
+    kie.claudeToolJson = oldClaude;
+  }
+});
+
 test('image analysis has a strong-model fallback and reports unverified images', () => {
   const root = path.join(__dirname, '..', 'src');
   const imageSource = fs.readFileSync(path.join(root, 'agents', 'imageAgent.js'), 'utf8');

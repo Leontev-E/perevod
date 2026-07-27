@@ -177,10 +177,30 @@ function literalBoundary(term) {
   }
 }
 
+function protectedTokenRe({ includeHtmlTags = true } = {}) {
+  const parts = [
+    'KIEPHP\\d+ENDK',
+    '\\{\\{[\\s\\S]*?\\}\\}',
+    '\\[\\[[^\\]\\r\\n]{1,160}\\]\\]',
+    '\\$\\{[^}\\r\\n]*\\}',
+    '<%[\\s\\S]{1,160}?%>',
+    '\\[%[\\s\\S]{1,160}?%\\]',
+    '(?<![\\w]):[A-Za-z_][\\w.-]*',
+    '__[A-Za-z][A-Za-z0-9_]*__',
+    '%\\d*\\$?[sdif]',
+    '\\{[A-Za-z_$][^{}\\r\\n]{0,100}\\}',
+    "https?:\\/\\/[^\\s\"'<>]+",
+    "mailto:[^\\s\"'<>]+",
+    '[\\w.+-]+@[\\w.-]+\\.[A-Za-z]{2,}',
+    '&(?:#\\d+|#x[\\da-f]+|[a-z][\\w]+);',
+  ];
+  if (includeHtmlTags) parts.splice(10, 0, '<\\/?[A-Za-z][^>]*>');
+  return new RegExp(parts.join('|'), 'giu');
+}
+
 function protectedTokens(value) {
   const text = String(value == null ? '' : value);
-  const re = /KIEPHP\d+ENDK|\{\{[\s\S]*?\}\}|\[\[[^\]\r\n]{1,160}\]\]|\$\{[^}\r\n]*\}|<%[\s\S]{1,160}?%>|\[%[\s\S]{1,160}?%\]|(?<![\w]):[A-Za-z_][\w.-]*|__[A-Za-z][A-Za-z0-9_]*__|%\d*\$?[sdif]|\{[A-Za-z_$][^{}\r\n]{0,100}\}|<\/?[A-Za-z][^>]*>|https?:\/\/[^\s"'<>]+|mailto:[^\s"'<>]+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|&(?:#\d+|#x[\da-f]+|[a-z][\w]+);/giu;
-  return (text.match(re) || []).sort();
+  return (text.match(protectedTokenRe()) || []).sort();
 }
 
 function safeApplyRepair(original, candidate) {
@@ -391,4 +411,5 @@ module.exports = {
   mergePostflightFormReport,
   hasFormFactorSignal,
   enforceFormFactorSignoff,
+  protectedTokenRe,
 };
