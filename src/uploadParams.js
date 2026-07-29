@@ -7,6 +7,7 @@ function value(body, key) {
 function parseUploadParams(body) {
   const b = body || {};
   return {
+    operation: 'translate',
     country: value(b, 'country'),
     language: value(b, 'language'),
     script: value(b, 'script'),

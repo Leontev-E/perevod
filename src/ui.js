@@ -40,9 +40,10 @@ h2{font-size:22px;font-weight:600;margin:0 0 8px}
 .lift:hover{transform:translateY(-3px);box-shadow:0 30px 60px -18px rgba(46,42,120,.5),inset 0 1px 0 rgba(255,255,255,.9)}
 label{display:block;font-weight:600;font-size:12.5px;color:#464c66;margin:0 0 8px;letter-spacing:.01em}
 .hint{display:block;font-weight:500;color:var(--muted);font-size:12px;margin-top:5px}
-input[type=text],input[type=password],input[type=number],input[type=file],select{width:100%;padding:13px 15px;border:1px solid var(--glassbrd);border-radius:13px;background:rgba(255,255,255,.72);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);color:var(--ink);font:500 15px Inter,system-ui,sans-serif;box-shadow:inset 0 1px 2px rgba(46,42,120,.06);transition:border-color .15s,box-shadow .15s}
+input[type=text],input[type=password],input[type=number],input[type=file],select,textarea{width:100%;padding:13px 15px;border:1px solid var(--glassbrd);border-radius:13px;background:rgba(255,255,255,.72);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);color:var(--ink);font:500 15px Inter,system-ui,sans-serif;box-shadow:inset 0 1px 2px rgba(46,42,120,.06);transition:border-color .15s,box-shadow .15s}
 input[type=file]{padding:10px 13px;font-weight:500}
-input:focus,select:focus{outline:none;border-color:rgba(139,92,246,.75);box-shadow:0 0 0 4px var(--ring),inset 0 1px 2px rgba(46,42,120,.06)}
+textarea{min-height:116px;resize:vertical;line-height:1.5}
+input:focus,select:focus,textarea:focus{outline:none;border-color:rgba(139,92,246,.75);box-shadow:0 0 0 4px var(--ring),inset 0 1px 2px rgba(46,42,120,.06)}
 ::placeholder{color:#9aa0bd;font-weight:500}
 .grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px}
 .field{margin-bottom:16px}
@@ -76,7 +77,18 @@ input:focus,select:focus{outline:none;border-color:rgba(139,92,246,.75);box-shad
 .alert.ok{background:rgba(236,253,245,.85);border-color:rgba(16,185,129,.4);color:#065f46;box-shadow:0 10px 24px -14px rgba(5,150,105,.4)}
 .tag{display:inline-flex;align-items:center;gap:7px;background:rgba(255,255,255,.72);border:1px solid var(--glassbrd);color:#6d28d9;font-weight:600;font-size:12px;padding:6px 13px;border-radius:999px;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);box-shadow:0 8px 18px -12px rgba(46,42,120,.4)}
 .tag::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--grad);box-shadow:0 0 10px rgba(139,92,246,.7)}
+.service-tabs{display:flex;gap:8px;padding:6px;margin:-10px 0 22px;background:rgba(255,255,255,.38);border:1px solid rgba(255,255,255,.62);border-radius:16px;width:max-content;max-width:100%;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);box-shadow:0 12px 26px -20px rgba(46,42,120,.5)}
+.service-tabs a{display:inline-flex;align-items:center;gap:7px;padding:9px 15px;border-radius:11px;color:#626985;font-size:13px;font-weight:700;white-space:nowrap}
+.service-tabs a.active{background:rgba(255,255,255,.88);color:#5b52e6;box-shadow:0 8px 20px -14px rgba(46,42,120,.65)}
+.mode-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:18px}
+.mode-card{display:block;margin:0;padding:16px;border:1px solid var(--glassbrd);border-radius:16px;background:rgba(255,255,255,.48);cursor:pointer;transition:border-color .15s,background .15s,transform .15s}
+.mode-card:has(input:checked){border-color:rgba(124,92,246,.56);background:rgba(139,92,246,.10);transform:translateY(-1px)}
+.mode-title{display:flex;align-items:center;gap:9px;color:var(--ink);font-size:14px;font-weight:700}
+.mode-fields{margin-top:13px}
+input[type=range]{width:100%;accent-color:#7c5cf6}
+.range-value{display:inline-flex;min-width:54px;justify-content:center;padding:5px 10px;border-radius:999px;background:rgba(139,92,246,.12);color:#5b52e6;font-weight:700}
 @media(max-width:640px){.grid3{grid-template-columns:1fr}.card{padding:22px;border-radius:20px}}
+@media(max-width:640px){.mode-grid{grid-template-columns:1fr}.service-tabs{width:100%}.service-tabs a{flex:1;justify-content:center}}
 @media(prefers-reduced-motion:reduce){.orb{animation:none}.orbw{transition:none}}
 `;
 
@@ -92,9 +104,12 @@ addEventListener('mouseleave',function(){if(logo)logo.style.transform='';});})()
 
 function layout(title, body, opts) {
   const o = opts || {};
-  const action = o.home === false ? `<a class="btn blue" href="/">＋ Новый</a>` : '';
+  const active = o.active === 'shorten' ? 'shorten' : 'translate';
+  const newHref = o.newHref || (active === 'shorten' ? '/shorten' : '/');
+  const newLabel = o.newLabel || (active === 'shorten' ? '＋ Новое сокращение' : '＋ Новый перевод');
+  const action = o.home === false ? `<a class="btn blue" href="${newHref}">${newLabel}</a>` : '';
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · Перевод лендингов</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · AI‑редактор лендингов</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="alternate icon" type="image/png" href="/favicon.png">
 ${FONTS}<style>${CSS}</style></head><body>
@@ -103,12 +118,16 @@ ${FONTS}<style>${CSS}</style></head><body>
 <div class="top">
   <a class="brand" href="/">
     <div class="logo" id="heroLogo">П</div>
-    <div><h1><span class="grad-text">Перевод лендингов</span></h1><div class="sub">Загрузите лендинг — получите готовую версию под нужное ГЕО. Тексты, цены, формы и картинки адаптированы, вёрстка остаётся целой.</div></div>
+    <div><h1><span class="grad-text">AI‑редактор лендингов</span></h1><div class="sub">Переводите сайты под новое ГЕО или сокращайте основной текст без потери смысла. Формы, код и вёрстка защищены на каждом шаге.</div></div>
   </a>
   <div class="row">${action}<a class="btn ghost" href="/settings">⚙ Настройки</a></div>
 </div>
+<nav class="service-tabs" aria-label="Инструменты">
+  <a href="/"${active === 'translate' ? ' class="active" aria-current="page"' : ''}>🌍 Перевод</a>
+  <a href="/shorten"${active === 'shorten' ? ' class="active" aria-current="page"' : ''}>✂ Сокращение</a>
+</nav>
 ${body}
-<div class="foot">Локализация лендингов под любое ГЕО · <a href="/settings">ключ kie.ai</a> · <a href="/logout" onclick="return confirm('Выйти?')">выйти</a></div>
+<div class="foot">AI‑обработка лендингов с защитой структуры · <a href="/settings">ключ kie.ai</a> · <a href="/logout" onclick="return confirm('Выйти?')">выйти</a></div>
 </div>${PARALLAX}</body></html>`;
 }
 
@@ -208,15 +227,90 @@ drop.addEventListener('drop',function(e){if(e.dataTransfer.files[0]){file.files=
 document.getElementById('f').addEventListener('submit',function(){var g=document.getElementById('go');g.disabled=true;g.textContent='Загружаем…';});
 var fkt=document.getElementById('formkit-toggle'),fkw=document.getElementById('formkit-select-wrap');
 if(fkt)fkt.addEventListener('change',function(){fkw.style.display=fkt.checked?'block':'none';});
-</script>`);
+</script>`, { active: 'translate' });
+}
+
+function shortenPage(opts) {
+  const noKey = opts && opts.hasKey === false;
+  const banner = noKey
+    ? `<div class="alert" style="margin-bottom:18px">Ключ kie.ai не задан — без него интеллектуальное сокращение не запустится. <a href="/settings"><b>Указать ключ →</b></a></div>`
+    : '';
+  return layout('Новое сокращение', `${banner}<div class="card">
+<div class="tag" style="margin-bottom:18px">Умное сокращение текста</div>
+<h2>Сделать лендинг короче — не слабее</h2>
+<div class="note" style="margin:6px 0 22px">Главный редактор сначала вычитывает весь сайт, затем сокращает повторы и тяжёлые формулировки, а независимый агент сверяет результат с оригиналом. Смысл, аргументация и сила оффера остаются.</div>
+<form method="post" action="/shorten-upload" enctype="multipart/form-data" id="shorten-form">
+  <div class="field">
+    <label>Лендинг (.zip)</label>
+    <div class="drop" id="shorten-drop"><input type="file" name="archive" id="shorten-file" accept=".zip" required style="display:none">
+      <div id="shorten-dropmsg" class="disp" style="font-size:19px;font-weight:600;color:var(--ink)">Перетащите ZIP сюда</div>
+      <div style="margin-top:6px">или <a href="#" id="shorten-pick">выберите файл</a></div></div>
+    <span class="hint">Архив обрабатывается целиком. Изображения, формы, кнопки, цены, скидки, таймеры, код, а также api.php, error.php, success.php и папки success/ error/ не изменяются.</span>
+  </div>
+
+  <label style="margin-top:20px">Как задать объём основного текста</label>
+  <div class="mode-grid">
+    <label class="mode-card" id="target-card">
+      <span class="mode-title"><input type="radio" name="shortenMode" value="target" checked style="width:auto"> Примерное число слов</span>
+      <span class="hint">Считается только рекламный и смысловой текст.</span>
+      <span class="mode-fields"><input name="targetWords" type="number" min="100" max="20000" step="50" value="700" inputmode="numeric"></span>
+    </label>
+    <label class="mode-card" id="percent-card">
+      <span class="mode-title"><input type="radio" name="shortenMode" value="percent" style="width:auto"> Сократить на процент</span>
+      <span class="hint">От исходного объёма основного текста.</span>
+      <span class="mode-fields">
+        <span class="row" style="justify-content:space-between;margin-bottom:7px"><span class="muted">Сокращение</span><span class="range-value" id="percent-value">40%</span></span>
+        <input name="reductionPercent" type="range" min="5" max="85" step="5" value="40">
+      </span>
+    </label>
+  </div>
+
+  <div class="field">
+    <label>Что обязательно сохранить <span class="hint" style="display:inline">— необязательно</span></label>
+    <textarea name="mustPreserve" maxlength="2000" placeholder="Например: сохранить квалификацию врача, гарантию возврата и историю клиента Анны"></textarea>
+    <span class="hint">Если есть критически важный аргумент, факт, оговорка или фраза — укажите здесь. Числа, имена, ссылки и технические плейсхолдеры защищаются автоматически.</span>
+  </div>
+
+  <div class="alert ok" style="margin:18px 0">
+    <b>Что входит в объём:</b> история, проблема, решение, преимущества, экспертные блоки, доказательства, отзывы и работа с возражениями.<br>
+    <b>Что не входит:</b> меню, кнопки, формы, цены, таймеры, остатки, юридический и системный текст.
+  </div>
+  <button class="btn big" type="submit" id="shorten-go">Сократить лендинг →</button>
+  <div class="note">На выходе — превью, отчёт «было / стало» и готовый ZIP. Если любой агент или браузерная проверка сомневается, архив честно помечается «нужна проверка».</div>
+</form></div>
+<script>
+(function(){
+var file=document.getElementById('shorten-file'),drop=document.getElementById('shorten-drop'),msg=document.getElementById('shorten-dropmsg');
+document.getElementById('shorten-pick').onclick=function(e){e.preventDefault();file.click();};
+file.onchange=function(){if(file.files[0])msg.textContent='📦 '+file.files[0].name+' ('+Math.round(file.files[0].size/1024)+' КБ)';};
+['dragover','dragenter'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add('drag');});});
+['dragleave','drop'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.remove('drag');});});
+drop.addEventListener('drop',function(e){if(e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
+var radios=document.querySelectorAll('input[name=shortenMode]'),target=document.querySelector('input[name=targetWords]'),range=document.querySelector('input[name=reductionPercent]'),out=document.getElementById('percent-value');
+function sync(){var exact=document.querySelector('input[name=shortenMode]:checked').value==='target';target.disabled=!exact;range.disabled=exact;document.getElementById('target-card').style.opacity=exact?'1':'.66';document.getElementById('percent-card').style.opacity=exact?'.66':'1';}
+radios.forEach(function(r){r.addEventListener('change',sync);});
+range.addEventListener('input',function(){out.textContent=range.value+'%';});
+sync();
+document.getElementById('shorten-form').addEventListener('submit',function(){var g=document.getElementById('shorten-go');g.disabled=true;g.textContent='Загружаем…';});
+})();
+</script>`, { active: 'shorten' });
 }
 
 function jobPage(job) {
-  const p = job.params;
+  const p = job.params || {};
+  const isShorten = p.operation === 'shorten';
   const formSummary = p.offerForm ? ` · <span class="muted">Форм-фактор: ${esc(p.offerForm)}</span>` : '';
-  return layout('Перевод', `<div class="card">
+  const shortenTarget = p.shortenMode === 'percent'
+    ? `сократить примерно на <b>${esc(p.reductionPercent)}%</b>`
+    : `цель около <b>${esc(p.targetWords)} слов</b>`;
+  const summary = isShorten
+    ? `<b>Сокращение лендинга</b> · ${shortenTarget}<span class="muted"> · формы, код и изображения защищены</span>`
+    : `<b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}`;
+  const newHref = isShorten ? '/shorten' : '/';
+  const newLabel = isShorten ? '＋ Новое сокращение' : '＋ Новый перевод';
+  return layout(isShorten ? 'Сокращение' : 'Перевод', `<div class="card">
   <div class="row" style="justify-content:space-between">
-    <div style="font-weight:600"><b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}</div>
+    <div style="font-weight:600">${summary}</div>
     <span class="pill run" id="status">${esc(job.status)}</span>
   </div>
   <div id="result" style="margin-top:16px"></div>
@@ -224,21 +318,28 @@ function jobPage(job) {
 </div>
 <script>
 var JOB=${JSON.stringify(job.id)};
+var IS_SHORTEN=${JSON.stringify(isShorten)};
 var logEl=document.getElementById('log'),statusEl=document.getElementById('status'),resEl=document.getElementById('result');
 function line(ev){var cls='l-'+(ev.type||'');var pre=ev.type==='step'?'▶ ':(ev.type==='warn'?'⚠ ':(ev.type==='error'?'✖ ':(ev.type==='file'?'':(ev.type==='image'?'':(ev.type==='done'?'✔ ':'· ')))));var d=document.createElement('div');d.className=cls;d.textContent=pre+(ev.msg||'');logEl.appendChild(d);logEl.scrollTop=logEl.scrollHeight;}
 function setStatus(s){var m={done:'готово',review:'нужна проверка',error:'ошибка',running:'в работе',queued:'в очереди'};statusEl.textContent=m[s]||s;statusEl.className='pill '+(s==='done'?'ok':(s==='review'?'warn':(s==='error'?'err':'run')));}
-function showResult(r){if(!r)return;var needsReview=!!(r.signoff&&r.signoff.verdict==='review');var title=needsReview?'Нужна проверка':'Готово';var icon=needsReview?'⚠':'🎉';var color=needsReview?'#b45309':'#059669';var shadow=needsReview?'rgba(180,83,9,.35)':'rgba(5,150,105,.4)';var h='<div class="card lift" style="box-shadow:0 24px 50px -18px '+shadow+',inset 0 1px 0 rgba(255,255,255,.9)"><div class="tag" style="margin-bottom:14px;color:'+color+'">'+title+'</div><h2>'+title+' '+icon+'</h2><div class="row" style="margin-top:14px"><a class="btn green" href="'+r.zip+'">⬇ Скачать ZIP</a> <a class="btn blue" href="'+r.preview+'" target="_blank">👁 Превью</a> <a class="btn ghost" href="/">＋ Новый перевод</a></div>';if(r.signoff&&r.signoff.message){h+='<div class="alert'+(needsReview?'':' ok')+'" style="margin-top:16px">'+esc(r.signoff.message)+'</div>';}
+function showResult(r){if(!r)return;var needsReview=!!(r.signoff&&r.signoff.verdict==='review');var title=needsReview?'Нужна проверка':'Готово';var icon=needsReview?'⚠':'🎉';var color=needsReview?'#b45309':'#059669';var shadow=needsReview?'rgba(180,83,9,.35)':'rgba(5,150,105,.4)';var h='<div class="card lift" style="box-shadow:0 24px 50px -18px '+shadow+',inset 0 1px 0 rgba(255,255,255,.9)"><div class="tag" style="margin-bottom:14px;color:'+color+'">'+title+'</div><h2>'+title+' '+icon+'</h2><div class="row" style="margin-top:14px"><a class="btn green" href="'+r.zip+'">⬇ Скачать ZIP</a> <a class="btn blue" href="'+r.preview+'" target="_blank">👁 Превью</a> <a class="btn ghost" href="${newHref}">${newLabel}</a></div>';if(r.signoff&&r.signoff.message){h+='<div class="alert'+(needsReview?'':' ok')+'" style="margin-top:16px">'+esc(r.signoff.message)+'</div>';}
 if(r.report&&r.report.render&&r.report.render.verdict){var rv=r.report.render;if(rv.verdict==='regression'){h+='<div class="alert" style="margin-top:16px">Возможно, где-то поехал элемент — на всякий случай откройте превью и проверьте глазами.</div>';}else if(rv.verdict==='ok'){h+='<div class="alert ok" style="margin-top:16px">Проверили в настоящем браузере — вёрстка и форма на месте.</div>';}}
+if(IS_SHORTEN&&r.report){var sr=r.report;h+='<div style="margin-top:18px"><b>Основной текст</b><div class="kv"><span>Было</span><b>'+(sr.sourceWords||0)+' слов</b></div><div class="kv"><span>Стало</span><b>'+(sr.finalWords||0)+' слов</b></div><div class="kv"><span>Сокращение</span><b>−'+(sr.reductionPercent||0)+'%</b></div><div class="kv"><span>Рабочая цель</span><b>≈'+(sr.effectiveTarget||0)+' слов</b></div></div>';
+if(sr.safetyAdjusted){h+='<div class="alert" style="margin-top:12px">Запрошенный объём был ниже безопасного минимума: редактор сохранил больше текста, чтобы не потерять смысл и аргументацию.</div>';}
+if(sr.audit){var qa=sr.audit;h+='<div style="margin-top:18px"><b>Независимый смысловой аудит</b><div class="kv"><span>Смысл и факты</span><b>'+(qa.coverageOk&&qa.factualFidelity?'сохранены':'нужна проверка')+'</b></div><div class="kv"><span>Сила аргументации</span><b>'+(qa.persuasionPreserved?'сохранена':'нужна проверка')+'</b></div><div class="kv"><span>Замечаний</span><b>'+((qa.issues&&qa.issues.length)||0)+'</b></div></div>';if(qa.summary){h+='<div class="note">'+esc(qa.summary)+'</div>';}}
+h+='<div style="margin-top:18px"><b>Защита сайта</b><div class="kv"><span>Фрагментов вне сокращения</span><b>'+(sr.protectedUnits||0)+'</b></div><div class="kv"><span>Откатов файлов</span><b>'+((sr.totals&&sr.totals.filesRolledBack)||0)+'</b></div><div class="kv"><span>Изображений изменено</span><b>0</b></div><div class="kv"><span>Защищённых файлов и картинок сверено</span><b>'+((sr.integrity&&sr.integrity.checked)||0)+'</b></div></div>';
+}else{
 if(r.report&&r.report.totals){var t=r.report.totals;h+='<div style="margin-top:16px"><div class="kv"><span>Переведено фрагментов</span><b>'+(t.units-(t.missing||0))+' / '+t.units+'</b></div><div class="kv"><span>Откатов (защита вёрстки)</span><b>'+(t.filesRolledBack||0)+'</b></div><div class="kv"><span>Картинок обновлено</span><b>'+(t.imagesChanged||0)+' / '+(t.imagesTotal||0)+'</b></div></div>';}
 if(r.report&&r.report.formFactor&&r.report.formFactor.enabled){var ff=r.report.formFactor;h+='<div style="margin-top:18px"><b>Проверка форм-фактора</b><div class="kv"><span>Целевой форм-фактор</span><b>'+esc(ff.target||ff.requested||'—')+'</b></div><div class="kv"><span>Исправлено упоминаний</span><b>'+(ff.corrected||0)+'</b></div><div class="kv"><span>Нерешённых упоминаний</span><b>'+(ff.unresolved||0)+'</b></div><div class="kv"><span>Картинок требуют проверки</span><b>'+(ff.imageUnverified||0)+'</b></div></div>';if(ff.unresolved){h+='<div class="alert" style="margin-top:12px">Остались сомнительные упоминания старого форм-фактора — проверьте их в превью.</div>';}if(ff.imageUnverified){h+='<div class="alert" style="margin-top:12px">На части изображений форм-фактор не удалось подтвердить автоматически — проверьте их в превью.</div>';}}
 if(r.report&&r.report.images){var imgs=r.report.images.filter(function(i){return i.changed;});if(imgs.length){h+='<div style="margin-top:18px"><b>Картинки: до / после</b>';imgs.forEach(function(i){h+='<div class="imgcmp"><figure><img src="'+i.original+'"><figcaption>до'+(i.kind==='product-replaced'?' · продукт':'')+'</figcaption></figure><figure><img src="'+i.preview+'"><figcaption>после</figcaption></figure></div>';});h+='</div>';}
 var kept=r.report.images.filter(function(i){return i.kind==='product-kept'||i.kind==='left-no-offer-photo'||i.kind==='left-composite-failed'||i.kind==='left-composite-unavailable';});if(kept.length){h+='<div class="alert" style="margin-top:16px">Продуктовые фото оставили без изменений ('+kept.map(function(i){return esc(i.relpath);}).join(', ')+'). Чтобы заменить их на реальный товар — загрузите «Фото оффера» и запустите заново.</div>';}}
+}
 h+='</div>';resEl.innerHTML=h;}
 function esc(s){return String(s).replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c];});}
 var es=new EventSource('/events/'+JOB);
 es.onmessage=function(e){var ev=JSON.parse(e.data);if(ev.type==='status'){setStatus(ev.status);}else{line(ev);}if(ev.type==='done'&&ev.result){setStatus(ev.result.signoff&&ev.result.signoff.verdict==='review'?'review':'done');showResult(ev.result);es.close();}if(ev.type==='error'){setStatus('error');es.close();}};
 es.onerror=function(){};
-</script>`, { home: false });
+</script>`, { home: false, active: isShorten ? 'shorten' : 'translate', newHref, newLabel });
 }
 
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
@@ -263,4 +364,4 @@ function settingsPage(o) {
 </div>`);
 }
 
-module.exports = { layout, loginPage, uploadPage, jobPage, settingsPage };
+module.exports = { layout, loginPage, uploadPage, shortenPage, jobPage, settingsPage };

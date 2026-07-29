@@ -8,10 +8,12 @@ const cfg = require('./config');
 const ui = require('./ui');
 const jobsStore = require('./jobs');
 const pipeline = require('./pipeline');
+const shortenPipeline = require('./shortenPipeline');
 const settings = require('./settings');
 const { stripPhpSafe } = require('./extract/mask');
 const { defaultsFor } = require('./util/lang');
 const { parseUploadParams } = require('./uploadParams');
+const { parseShortenParams } = require('./shortenParams');
 
 const app = express();
 app.disable('x-powered-by');
@@ -108,6 +110,7 @@ app.post('/settings', requireAuth, (req, res) => {
 
 // ---- pages ----
 app.get('/', requireAuth, (req, res) => res.send(ui.uploadPage({ hasKey: settings.hasKieKey() })));
+app.get('/shorten', requireAuth, (req, res) => res.send(ui.shortenPage({ hasKey: settings.hasKieKey() })));
 
 const uploadFields = upload.fields([{ name: 'archive', maxCount: 1 }, { name: 'offerPhotos', maxCount: 8 }]);
 app.post('/upload', requireAuth, uploadFields, (req, res) => {
@@ -129,6 +132,24 @@ app.post('/upload', requireAuth, uploadFields, (req, res) => {
   }
   setImmediate(() => pipeline.runJob(jobsStore.getJob(job.id)));
   res.redirect('/job/' + job.id);
+});
+
+const shortenUpload = upload.single('archive');
+app.post('/shorten-upload', requireAuth, shortenUpload, (req, res) => {
+  if (!settings.hasKieKey()) return res.redirect('/settings?nokey=1');
+  if (!req.file) return res.status(400).send('Нет файла архива');
+  let params;
+  try {
+    params = parseShortenParams(req.body);
+  } catch (error) {
+    return res.status(400).type('text').send('Некорректные параметры: ' + String(error.message || error));
+  }
+  params.sourceName = path.basename(req.file.originalname || 'landing.zip');
+  const job = jobsStore.createJob(params);
+  const jd = jobsStore.jobDir(job.id);
+  fs.writeFileSync(path.join(jd, 'upload.zip'), req.file.buffer);
+  setImmediate(() => shortenPipeline.runJob(jobsStore.getJob(job.id)));
+  return res.redirect('/job/' + job.id);
 });
 
 app.get('/job/:id', requireAuth, (req, res) => {
@@ -158,7 +179,13 @@ app.get('/download/:id', requireAuth, (req, res) => {
   const zip = path.join(jobsStore.jobDir(req.params.id), 'result.zip');
   if (!fs.existsSync(zip)) return res.status(404).send('Архив не готов');
   const p = jobsStore.getJob(req.params.id);
-  const name = (p && p.params && p.params.offerName ? p.params.offerName.replace(/[^\w.-]+/g, '_') : 'landing') + '_' + (p && p.params && p.params.country || '') + '.zip';
+  const isShorten = p && p.params && p.params.operation === 'shorten';
+  const originalBase = isShorten && p.params.sourceName
+    ? path.basename(p.params.sourceName, path.extname(p.params.sourceName))
+    : '';
+  const name = isShorten
+    ? (originalBase.replace(/[^\p{L}\p{N}._-]+/gu, '_') || 'landing') + '_shortened.zip'
+    : (p && p.params && p.params.offerName ? p.params.offerName.replace(/[^\w.-]+/g, '_') : 'landing') + '_' + (p && p.params && p.params.country || '') + '.zip';
   res.download(zip, name);
 });
 

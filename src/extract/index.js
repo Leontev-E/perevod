@@ -76,7 +76,7 @@ function makeFileProcessor(relpath, content) {
     const ex = extractJson(content);
     return {
       type,
-      units: ex.units,
+      units: ex.units.map(u => ({ ...u, scope: 'json-file' })),
       apply(map) { return ex.apply(map); }
     };
   }
@@ -86,7 +86,7 @@ function makeFileProcessor(relpath, content) {
     if (!ex.ok) return { type, units: [], apply: () => ({ content, failures: ['js-parse-failed'] }) };
     return {
       type,
-      units: ex.units.map(u => ({ id: u.localId, kind: 'js', text: u.text, ctx: 'js-file' })),
+      units: ex.units.map(u => ({ id: u.localId, kind: 'js', text: u.text, ctx: 'js-file', scope: 'js-file' })),
       apply(map) {
         const res = ex.rebuild(map);
         return { content: res.ok ? res.code : content, failures: res.ok ? [] : ['js-rebuild-failed'] };

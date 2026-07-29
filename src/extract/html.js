@@ -33,6 +33,15 @@ function isFullDocument(src) {
   return /<!doctype/i.test(src) || /<html[\s>]/i.test(src);
 }
 
+function scopePart(node, name) {
+  if (!name || name[0] === '#') return '';
+  const clean = (value) => String(value || '').trim().replace(/[^\p{L}\p{N}_-]+/gu, '-').slice(0, 80);
+  const id = clean(getAttr(node, 'id'));
+  const classes = (getAttr(node, 'class') || '').trim().split(/\s+/)
+    .filter(Boolean).slice(0, 4).map(clean).filter(Boolean);
+  return name + (id ? '#' + id : '') + classes.map(c => '.' + c).join('');
+}
+
 function extractHtml(source) {
   const isFragment = !isFullDocument(source);
   const doc = isFragment ? parse5.parseFragment(source) : parse5.parse(source);
@@ -49,18 +58,25 @@ function extractHtml(source) {
   let secCounter = 0;
   const SECTION_TAGS = new Set(['section', 'article', 'main', 'header', 'footer', 'aside']);
 
-  function walk(node, parentTag, sec) {
+  function walk(node, parentTag, sec, ancestors) {
     const name = node.tagName || node.nodeName;
 
     if (name === '#text') {
       if (!SKIP_TEXT_PARENTS.has(parentTag) && isTranslatableText(node.value)) {
         const id = 't' + (n++);
         textNodes.set(id, node);
-        units.push({ id, kind: 'text', text: node.value, ctx: parentTag || '', sec });
+        units.push({ id, kind: 'text', text: node.value, ctx: parentTag || '', sec, scope: ancestors.join('>') });
       }
       return;
     }
     if (name === '#comment' || name === '#documentType') return;
+
+    const part = scopePart(node, name);
+    let nextAncestors = part ? ancestors.concat(part) : ancestors;
+    // Bound repeated scope metadata on maliciously deep/verbose markup while
+    // retaining both document roots and the nearest semantic ancestors.
+    if (nextAncestors.length > 32) nextAncestors = nextAncestors.slice(0, 4).concat(nextAncestors.slice(-28));
+    const scope = nextAncestors.join('>');
 
     // respect translate="no" / class="notranslate"
     if (node.attrs) {
@@ -70,11 +86,11 @@ function extractHtml(source) {
         // still descend for scripts? no — skip entire subtree for text
         return;
       }
-      collectAttrs(node, sec);
+      collectAttrs(node, sec, scope);
     }
 
     if (name === 'script') {
-      handleScript(node, sec);
+      handleScript(node, sec, scope);
       return; // don't descend into script text as text
     }
     if (name === 'style') return;
@@ -84,10 +100,10 @@ function extractHtml(source) {
     const kids = node.childNodes || node.content && node.content.childNodes || [];
     // <template> content lives under node.content
     const childList = node.content ? node.content.childNodes : kids;
-    for (const c of childList) walk(c, name, childSec);
+    for (const c of childList) walk(c, name, childSec, nextAncestors);
   }
 
-  function collectAttrs(node, sec) {
+  function collectAttrs(node, sec, scope) {
     const tag = node.tagName;
     for (const attr of node.attrs) {
       const an = attr.name;
@@ -102,12 +118,12 @@ function extractHtml(source) {
       if (take && isTranslatableText(attr.value)) {
         const id = 'a' + (n++);
         attrRefs.set(id, attr);
-        units.push({ id, kind: 'attr', text: attr.value, ctx: `${tag}[${an}]`, sec });
+        units.push({ id, kind: 'attr', text: attr.value, ctx: `${tag}[${an}]`, sec, scope });
       }
     }
   }
 
-  function handleScript(node, sec) {
+  function handleScript(node, sec, scope) {
     const type = (getAttr(node, 'type') || '').toLowerCase();
     const isJs = !type || /javascript|module|ecmascript|^text\/js$/.test(type);
     if (!isJs) return; // JSON-LD, templates, etc. — leave alone
@@ -120,12 +136,12 @@ function extractHtml(source) {
     for (const u of ex.units) {
       const gid = 'js_' + (n++);
       idMap.set(gid, u.localId);
-      units.push({ id: gid, kind: 'js', text: u.text, ctx: 'inline-script', sec });
+      units.push({ id: gid, kind: 'js', text: u.text, ctx: 'inline-script', sec, scope });
     }
     scripts.push({ textNode, extractor: ex, idMap });
   }
 
-  walk(doc, null, 0);
+  walk(doc, null, 0, []);
 
   function applyAndSerialize(translationMap) {
     const failures = [];
