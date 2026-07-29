@@ -119,13 +119,15 @@ async function claudeJson(args) {
 }
 
 // ---- GPT 5.5 (orchestrator / QA) ---------------------------------------------
-async function gpt({ instructions, input, effort = 'medium', retries = 3 }) {
+async function gpt({ instructions, input, effort = 'medium', retries = 3, tools, toolChoice }) {
   // input may be a plain string or an array of {role, content:[{type:'input_text',text}]}
   const shaped = typeof input === 'string'
     ? [{ role: 'user', content: [{ type: 'input_text', text: input }] }]
     : input;
   const body = { model: cfg.kie.gptModel, stream: false, input: shaped, reasoning: { effort } };
   if (instructions) body.instructions = instructions;
+  if (Array.isArray(tools) && tools.length) body.tools = tools;
+  if (toolChoice) body.tool_choice = toolChoice;
   const json = await fetchJson(cfg.kie.gptUrl, {
     method: 'POST', headers: authHeaders(), body: JSON.stringify(body)
   }, { retries, timeoutMs: 240000 });
@@ -135,6 +137,66 @@ async function gpt({ instructions, input, effort = 'medium', retries = 3 }) {
 async function gptJson(args) {
   const { text, raw } = await gpt(args);
   return { obj: extractJson(text), text, raw };
+}
+
+function extractFunctionCallJson(raw, toolName) {
+  const output = raw && (raw.output || raw.outputs);
+  if (!Array.isArray(output)) return null;
+  const queue = [...output];
+  while (queue.length) {
+    const item = queue.shift();
+    if (!item || typeof item !== 'object') continue;
+    if (Array.isArray(item.content)) queue.push(...item.content);
+    if (item.type !== 'function_call' && item.type !== 'tool_call') continue;
+    if (toolName && item.name && item.name !== toolName) continue;
+    const value = item.arguments != null ? item.arguments
+      : item.input != null ? item.input
+        : item.parameters;
+    if (value && typeof value === 'object') return value;
+    if (typeof value === 'string') {
+      const parsed = extractJson(value);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  }
+  return null;
+}
+
+// GPT Responses custom-function path. KIE documents function calling on the
+// /codex/v1/responses endpoint; forcing one function gives the fallback model
+// the same authoritative JSON contract as Claude's tool_use path.
+async function gptToolJson({
+  instructions,
+  input,
+  toolName = 'emit',
+  description = 'Return the structured result.',
+  schema,
+  effort = 'high',
+  retries = 1,
+}) {
+  const tools = [{
+    type: 'function',
+    name: toolName,
+    description,
+    parameters: schema,
+    strict: true,
+  }];
+  const toolChoice = { type: 'function', name: toolName };
+  const { text, raw } = await gpt({
+    instructions,
+    input,
+    effort,
+    retries,
+    tools,
+    toolChoice,
+  });
+  const called = extractFunctionCallJson(raw, toolName);
+  const obj = called || extractJson(text);
+  return {
+    obj: obj && typeof obj === 'object' ? obj : null,
+    via: called ? 'tool' : (obj ? 'text' : 'none'),
+    text,
+    raw,
+  };
 }
 
 // ---- OpenAI-compatible chat completions (Grok / DeepSeek / etc.) --------------
@@ -370,7 +432,7 @@ function extractJson(text) {
 }
 
 module.exports = {
-  claude, claudeJson, claudeToolJson, gpt, gptJson, orchestrateJson, chatCompletion,
+  claude, claudeJson, claudeToolJson, gpt, gptJson, gptToolJson, orchestrateJson, chatCompletion,
   uploadBase64, createImageTask, pollImageTask, grokEditImage, editImageFallback, downloadBuffer,
   extractJson, fetchJson
 };

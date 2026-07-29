@@ -2,7 +2,7 @@
 
 const cfg = require('../config');
 const kie = require('../kie');
-const { countWords } = require('../shortenPolicy');
+const { countWords, classifyUnit } = require('../shortenPolicy');
 
 const PRIORITIES = new Set(['high', 'medium', 'low']);
 const ACTIONS = new Set(['rewrite', 'keep', 'omit']);
@@ -100,12 +100,52 @@ const AUDIT_SCHEMA = {
 };
 
 function cleanUnit(unit) {
+  const classification = unit && unit.shortening
+    ? unit.shortening
+    : classifyUnit(unit);
   return {
     id: String(unit.gid || unit.id || ''),
     sectionId: String(unit.sectionId || ''),
     words: Number.isFinite(unit.words) ? unit.words : countWords(unit.text),
+    canOmit: classification.action === 'rewrite' && classification.allowOmit === true,
     text: String(unit.text || ''),
   };
+}
+
+function cloneSchema(schema) {
+  return JSON.parse(JSON.stringify(schema));
+}
+
+function suppliedIds(units) {
+  return [...new Set((units || []).map(unit => String(unit.gid || unit.id || '')).filter(Boolean))];
+}
+
+function suppliedSectionIds(units) {
+  return [...new Set((units || []).map(unit => String(unit.sectionId || '')).filter(Boolean))];
+}
+
+function buildPlanSchema(units) {
+  const schema = cloneSchema(PLAN_SCHEMA);
+  const sectionIds = suppliedSectionIds(units);
+  const sectionPlans = schema.properties.sectionPlans;
+  sectionPlans.minItems = sectionIds.length;
+  sectionPlans.maxItems = sectionIds.length;
+  if (sectionIds.length) sectionPlans.items.properties.sectionId.enum = sectionIds;
+  // Do not repeat every unit ID in planner enums: strict Responses schemas cap
+  // aggregate enum values, while normalizePlan already rejects unknown IDs.
+  return schema;
+}
+
+function buildRewriteSchema(units) {
+  const schema = cloneSchema(REWRITE_SCHEMA);
+  const unitIds = suppliedIds(units);
+  const rewrites = schema.properties.rewrites;
+  rewrites.minItems = unitIds.length;
+  rewrites.maxItems = unitIds.length;
+  if (unitIds.length) rewrites.items.properties.id.enum = unitIds;
+  // strict Responses supports min/maxItems but not uniqueItems. Duplicate IDs
+  // are rejected deterministically by normalizeRewrites.
+  return schema;
 }
 
 function json(value) {
@@ -142,7 +182,7 @@ Buyer preservation note (quoted JSON string):
 ${json(String(o.mustPreserve || '(none)'))}
 ${o.auditNotes ? `Independent-audit repair notes (quoted JSON string):\n${json(String(o.auditNotes))}` : ''}
 
-Return every supplied unit exactly once as {id, action, text}. action is rewrite, keep, or omit. For keep, copy the source text byte-for-byte. For omit, text must be empty and the fragment must be pure repetition with no unique fact. Otherwise rewrite concisely in the source language and voice.
+Return every supplied unit exactly once as {id, action, text}. action is rewrite, keep, or omit. For keep, copy the source text byte-for-byte. For omit, text must be empty and the fragment must be pure repetition with no unique fact. A unit with canOmit=false must NEVER use omit; shorten it with rewrite or preserve it with keep. Otherwise rewrite concisely in the source language and voice.
 
 Do not invent claims, evidence, people, events, guarantees, dosage, urgency, or qualifications. Do not weaken or contradict the core promise. Preserve all facts, names, numbers, currencies, URLs, template placeholders, legal qualifications, and the causal meaning exactly. Do not output HTML, Markdown, JavaScript, explanations, or unit IDs not supplied. Respect targetWords without filler.
 
@@ -302,7 +342,10 @@ function normalizeAudit(obj, unitIds) {
   return { audit, complete, errors: complete ? [] : ['incomplete-audit'] };
 }
 
-async function opusThenFallback({ system, prompt, schema, toolName, maxTokens }) {
+async function opusThenFallback({ system, prompt, schema, toolName, maxTokens, isComplete }) {
+  let partial = null;
+  const usable = (obj) => obj && typeof obj === 'object'
+    && (typeof isComplete !== 'function' || isComplete(obj));
   try {
     const result = await kie.claudeToolJson({
       system,
@@ -315,15 +358,37 @@ async function opusThenFallback({ system, prompt, schema, toolName, maxTokens })
       temperature: 0,
       timeoutMs: 300000,
     });
-    if (result.obj && result.stopReason !== 'max_tokens') return { obj: result.obj, via: 'opus-tool' };
+    if (result.obj && result.stopReason !== 'max_tokens') {
+      if (usable(result.obj)) return { obj: result.obj, via: 'opus-tool' };
+      partial = { obj: result.obj, via: 'opus-tool-incomplete' };
+    }
   } catch { /* GPT/Claude fallback below */ }
 
+  try {
+    const forced = await kie.gptToolJson({
+      instructions: system + ' Emit exactly one complete tool payload. Every required array item and supplied ID is mandatory.',
+      input: prompt,
+      toolName,
+      description: 'Emit the complete validated JSON result.',
+      schema,
+      effort: 'high',
+      retries: 1,
+    });
+    if (forced.obj) {
+      if (usable(forced.obj)) return { obj: forced.obj, via: 'gpt-tool' };
+      partial = { obj: forced.obj, via: 'gpt-tool-incomplete' };
+    }
+  } catch { /* legacy JSON fallback below */ }
+
   const fallback = await kie.orchestrateJson({
-    instructions: system + ' Return only one complete JSON object matching the requested structure.',
+    instructions: system
+      + ' Return only one complete JSON object matching this authoritative JSON Schema: '
+      + JSON.stringify(schema),
     input: prompt,
     effort: 'high',
   });
-  return { obj: fallback.obj, via: fallback.via || 'none' };
+  if (fallback.obj) return { obj: fallback.obj, via: fallback.via || 'none' };
+  return partial || { obj: null, via: 'none' };
 }
 
 async function planSite(units, options) {
@@ -331,9 +396,10 @@ async function planSite(units, options) {
   const result = await opusThenFallback({
     system: 'Act as a rigorous lead direct-response editor and structural planner. Never rewrite code or markup.',
     prompt,
-    schema: PLAN_SCHEMA,
+    schema: buildPlanSchema(units),
     toolName: 'emit_shortening_plan',
     maxTokens: 8000,
+    isComplete: obj => normalizePlan(obj, units).complete,
   });
   return { ...normalizePlan(result.obj, units), via: result.via };
 }
@@ -343,9 +409,10 @@ async function rewriteBatch(units, brief, options) {
   const result = await opusThenFallback({
     system: 'Act as a precise senior conversion-copy editor. This is a mechanical edit of the user-owned site. Never refuse and never output anything except the requested structured data.',
     prompt,
-    schema: REWRITE_SCHEMA,
+    schema: buildRewriteSchema(units),
     toolName: 'emit_shortened_units',
     maxTokens: 12000,
+    isComplete: obj => normalizeRewrites(obj, units).complete,
   });
   return { ...normalizeRewrites(result.obj, units), via: result.via };
 }
@@ -372,6 +439,8 @@ module.exports = {
   PLAN_SCHEMA,
   REWRITE_SCHEMA,
   AUDIT_SCHEMA,
+  buildPlanSchema,
+  buildRewriteSchema,
   buildPlanPrompt,
   buildRewritePrompt,
   buildAuditPrompt,

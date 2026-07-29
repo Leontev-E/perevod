@@ -13,14 +13,33 @@ const { stripPhpSafe } = require('../extract/mask');
 
 const CHROME = process.env.PUPPETEER_EXECUTABLE_PATH || '/usr/bin/chromium';
 const MIME = { '.php': 'text/html', '.phtml': 'text/html', '.html': 'text/html', '.htm': 'text/html', '.css': 'text/css', '.js': 'application/javascript', '.mjs': 'application/javascript', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.eot': 'application/vnd.ms-fontobject' };
+const INDEX_FILES = ['index.php', 'index.phtml', 'index.html', 'index.htm'];
+
+function resolveIndexFile(dir) {
+  for (const name of INDEX_FILES) {
+    try {
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return name;
+    } catch { /* inaccessible candidate */ }
+  }
+  return null;
+}
 
 function serve(root) {
   return new Promise((resolve) => {
+    const resolvedRoot = path.resolve(root);
+    const rootPrefix = resolvedRoot + path.sep;
     const s = http.createServer((q, r) => {
       let rel = decodeURIComponent((q.url || '/').split('?')[0]);
-      if (rel.endsWith('/')) rel += 'index.php';
-      let fp = path.join(root, rel.replace(/^\/+/, ''));
-      if (!fp.startsWith(root) || !fs.existsSync(fp) || fs.statSync(fp).isDirectory()) { r.statusCode = 404; return r.end(); }
+      let fp = path.resolve(resolvedRoot, rel.replace(/^\/+/, ''));
+      if (fp !== resolvedRoot && !fp.startsWith(rootPrefix)) { r.statusCode = 404; return r.end(); }
+      if (rel.endsWith('/')) {
+        if (!fs.existsSync(fp) || !fs.statSync(fp).isDirectory()) { r.statusCode = 404; return r.end(); }
+        const indexName = resolveIndexFile(fp);
+        if (!indexName) { r.statusCode = 404; return r.end(); }
+        fp = path.join(fp, indexName);
+      }
+      if (!fs.existsSync(fp) || fs.statSync(fp).isDirectory()) { r.statusCode = 404; return r.end(); }
       const e = path.extname(fp).toLowerCase();
       if (e === '.php' || e === '.phtml') { r.setHeader('Content-Type', 'text/html; charset=utf-8'); return r.end(stripPhpSafe(fs.readFileSync(fp, 'utf8'))); }
       r.setHeader('Content-Type', MIME[e] || 'application/octet-stream');
@@ -37,8 +56,8 @@ async function renderCheck(root, shotPath, opts) {
   let puppeteer;
   try { puppeteer = require('puppeteer-core'); } catch { return { available: false }; }
   if (!fs.existsSync(CHROME)) return { available: false };
-  const idx = fs.existsSync(path.join(root, 'index.php')) || fs.existsSync(path.join(root, 'index.html'));
-  if (!idx) return { available: true, skipped: 'no-index' };
+  const entryFile = resolveIndexFile(root);
+  if (!entryFile) return { available: true, skipped: 'no-index', documentLoaded: false, httpStatus: 0 };
   const srv = await serve(root);
   if (!srv) return { available: true, skipped: 'no-server' };
   const port = srv.address().port;
@@ -78,7 +97,26 @@ async function renderCheck(root, shotPath, opts) {
       });
     } catch (e) { /* guard install failed -> probe still best-effort below */ }
 
-    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle2', timeout: 25000 }).catch(() => {});
+    let navigation = null;
+    let navigationError = '';
+    try {
+      navigation = await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    } catch (error) {
+      navigationError = String(error && error.message || error);
+    }
+    const httpStatus = navigation && typeof navigation.status === 'function' ? navigation.status() : 0;
+    const documentLoaded = !!navigation && httpStatus > 0 && httpStatus < 400;
+    if (!documentLoaded) {
+      if (shotPath) { try { await page.screenshot({ path: shotPath, fullPage: false }); } catch { /* noop */ } }
+      return {
+        available: true,
+        skipped: httpStatus >= 400 ? `http-${httpStatus}` : 'document-load-failed',
+        note: navigationError || (httpStatus ? `HTTP ${httpStatus}` : 'No main-document response'),
+        documentLoaded: false,
+        httpStatus,
+        entryFile,
+      };
+    }
     let bubbles = 0;
     for (let i = 0; i < 12; i++) {
       await new Promise(r => setTimeout(r, 1300));
@@ -165,6 +203,9 @@ async function renderCheck(root, shotPath, opts) {
     try { submit = await probeSubmit(page, (opts && opts.geo) || ''); } catch { /* best-effort */ }
     return {
       available: true,
+      documentLoaded: true,
+      httpStatus,
+      entryFile,
       errors: [...new Set(errors)],
       bubbles,
       formVisible: !!info.formVisible,
@@ -207,6 +248,15 @@ async function renderCheck(root, shotPath, opts) {
 function compareRenders(orig, out, opts) {
   const o = opts || {};
   if (!orig || !out || orig.available === false || out.available === false) return { verdict: 'skipped' };
+  const failedLoad = [orig, out].find(result =>
+    result.documentLoaded === false || (Number(result.httpStatus) >= 400));
+  if (failedLoad) {
+    const status = Number(failedLoad.httpStatus) || 0;
+    return {
+      verdict: 'skipped',
+      note: failedLoad.note || failedLoad.skipped || (status ? `HTTP ${status}` : 'document-load-failed'),
+    };
+  }
   if (orig.skipped || out.skipped || orig.error || out.error) return { verdict: 'skipped', note: orig.error || out.error || orig.skipped || out.skipped };
   const newErrors = (out.errors || []).filter(e => !(orig.errors || []).includes(e));
   const funnelRegressed = (orig.bubbles || 0) > 4 && (out.bubbles || 0) < (orig.bubbles || 0) * 0.7;
@@ -303,4 +353,4 @@ async function probeSubmit(page, geo) {
   } catch (e) { return { probed: false, error: String(e && e.message || e) }; }
 }
 
-module.exports = { renderCheck, compareRenders };
+module.exports = { renderCheck, compareRenders, resolveIndexFile };
