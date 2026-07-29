@@ -212,12 +212,23 @@ function evaluateSignoff(input) {
   if (v.target && Number(v.finalWords) > Number(v.target.upper)) reasons.push('over-target');
 
   const verdict = reasons.length ? 'review' : 'ok';
+  const reasonLabels = {
+    'stage-planner-incomplete': 'смысловой план получен не полностью',
+    'stage-writer-incomplete': 'редактор не завершил все безопасные правки',
+    'stage-auditor-incomplete': 'независимый аудит получен не полностью',
+    'unsafe-rewrites': 'часть предложенных правок отклонена защитой',
+    'audit-review': 'аудит обнаружил смысловые замечания',
+    'render-review': 'проверка сайта в браузере не пройдена',
+    'over-target': 'итоговый объём выше целевого диапазона',
+  };
   return {
     verdict,
     reasons,
     message: verdict === 'ok'
       ? 'Текст сокращён, смысл и структура прошли независимую проверку.'
-      : 'Архив собран, но перед запуском нужна ручная проверка: ' + reasons.join(', ') + '.',
+      : 'Архив собран, но перед запуском нужна ручная проверка: '
+        + reasons.map(reason => reasonLabels[reason] || 'непройденная проверка').join('; ')
+        + '.',
   };
 }
 
@@ -308,19 +319,26 @@ function applyValidatedRewrites(units, rewriteItems) {
       failures.push({ id, reasons: ['missing-result'] });
       stats.missing++;
     } else {
-      const checked = validateRewrite(unit, item);
+      // Models occasionally emit a valid shorter text but label it as "keep".
+      // The action is metadata; the candidate text still passes every
+      // deterministic safety check before it can be applied.
+      const normalizedItem = item.action === 'keep'
+        && String(item.text == null ? '' : item.text) !== String(unit.text || '')
+        ? { ...item, action: 'rewrite' }
+        : item;
+      const checked = validateRewrite(unit, normalizedItem);
       if (!checked.ok) {
         translations[id] = String(unit.text || '');
         failures.push({ id, reasons: checked.reasons });
         stats.rejected++;
-      } else if (item.action === 'omit') {
+      } else if (normalizedItem.action === 'omit') {
         translations[id] = '';
         stats.omitted++;
-      } else if (item.action === 'keep') {
+      } else if (normalizedItem.action === 'keep') {
         translations[id] = String(unit.text || '');
         stats.kept++;
       } else {
-        translations[id] = String(item.text);
+        translations[id] = String(normalizedItem.text);
         stats.rewritten++;
       }
     }

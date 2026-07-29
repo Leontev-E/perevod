@@ -249,6 +249,23 @@ test('sign-off never reports clean success for incomplete AI stages or unsafe ou
     render: { verdict: 'ok' },
   });
   assert.equal(inconsistentAudit.verdict, 'review', 'an internally inconsistent audit can never produce green sign-off');
+
+  const overTarget = policy.evaluateSignoff({
+    stages: { planner: true, writer: true, auditor: true },
+    target: { effectiveTarget: 700, lower: 665, upper: 735 },
+    finalWords: 760,
+    validationFailures: [],
+    audit: {
+      verdict: 'ok',
+      coverageOk: true,
+      coreMessagePreserved: true,
+      persuasionPreserved: true,
+      factualFidelity: true,
+    },
+    render: { verdict: 'ok' },
+  });
+  assert.match(overTarget.message, /целев|объём/i);
+  assert.doesNotMatch(overTarget.message, /over-target|stage-|unsafe-rewrites/i);
 });
 
 test('section budgets meet the whole-site target while respecting safety minima and priorities', () => {
@@ -285,4 +302,24 @@ test('validated rewrite application keeps originals for missing or unsafe agent 
   assert.equal(applied.failures.some((f) => f.id === 'u1' && f.reasons.includes('protected-numbers')), true);
   assert.equal(applied.failures.some((f) => f.id === 'u3' && f.reasons.includes('missing-result')), true);
   assert.equal(applied.failures.some((f) => f.id === 'unknown' && f.reasons.includes('unknown-id')), true);
+});
+
+test('a changed text mislabeled as keep is recovered as a validated rewrite', () => {
+  const units = [{
+    gid: 'u1',
+    kind: 'text',
+    ctx: 'p',
+    scope: 'html>body>main>article>p',
+    text: 'Анна получила заметный результат за 30 дней и подробно рассказала о каждом этапе.',
+  }];
+  const applied = policy.applyValidatedRewrites(units, [{
+    id: 'u1',
+    action: 'keep',
+    text: 'Анна получила результат за 30 дней.',
+  }]);
+
+  assert.equal(applied.translations.u1, 'Анна получила результат за 30 дней.');
+  assert.equal(applied.stats.rewritten, 1);
+  assert.equal(applied.stats.rejected, 0);
+  assert.deepEqual(applied.failures, []);
 });

@@ -25,6 +25,30 @@ const PLAN_CHARS = Math.max(50000, parseInt(process.env.SHORTEN_PLAN_CHARS || '1
 const WRITE_BATCH_CHARS = Math.max(5000, parseInt(process.env.SHORTEN_BATCH_CHARS || '16000', 10));
 const AUDIT_CHARS = Math.max(50000, parseInt(process.env.SHORTEN_AUDIT_CHARS || '140000', 10));
 
+function boundedInteger(value, fallback, minimum, maximum) {
+  const parsed = parseInt(value, 10);
+  const safe = Number.isFinite(parsed) ? parsed : fallback;
+  return Math.max(minimum, Math.min(maximum, safe));
+}
+
+const MAX_TIGHTEN_ROUNDS = boundedInteger(process.env.SHORTEN_TIGHTEN_ROUNDS, 4, 1, 6);
+const MAX_TIGHTEN_CALLS = boundedInteger(process.env.SHORTEN_TIGHTEN_CALLS, 6, 3, 6);
+
+function tighteningCallLimit() {
+  return MAX_TIGHTEN_CALLS;
+}
+
+function writerStageComplete(options) {
+  const o = options || {};
+  return o.responseComplete === true
+    && (!Array.isArray(o.validationFailures) || o.validationFailures.length === 0)
+    && Number(o.finalWords) <= Number(o.upperTarget);
+}
+
+function combineWriterResponses(current, next) {
+  return current === true && next === true;
+}
+
 function log(id, type, msg, extra) {
   jobsStore.emit(id, Object.assign({ type, msg }, extra));
 }
@@ -297,8 +321,18 @@ function buildWriterBatches(units, sections, budgets) {
   return batches;
 }
 
-async function runWriter(units, sections, budgets, plan, params, id, label, auditNotes) {
-  const batches = buildWriterBatches(units, sections, budgets);
+async function runWriter(units, sections, budgets, plan, params, id, label, writerOptions) {
+  const extra = typeof writerOptions === 'string'
+    ? { auditNotes: writerOptions }
+    : (writerOptions || {});
+  const allBatches = buildWriterBatches(units, sections, budgets);
+  const callLimit = Number.isFinite(Number(extra.maxCalls))
+    ? Math.max(0, Math.round(Number(extra.maxCalls)))
+    : allBatches.length;
+  const batches = allBatches.slice(0, callLimit);
+  const attemptedUnits = batches.flatMap(batch => batch.units);
+  const agentOptions = { ...extra };
+  delete agentOptions.maxCalls;
   const items = [];
   let complete = true;
   const vias = [];
@@ -310,7 +344,7 @@ async function runWriter(units, sections, budgets, plan, params, id, label, audi
         sectionId: batch.sectionId,
         targetWords: batch.targetWords,
         mustPreserve: params.mustPreserve,
-        auditNotes,
+        ...agentOptions,
       });
     } catch (error) {
       result = { rewrites: [], complete: false, via: 'none', errors: [String(error.message || error)] };
@@ -321,11 +355,14 @@ async function runWriter(units, sections, budgets, plan, params, id, label, audi
     log(id, result.complete ? 'progress' : 'warn',
       `${label}: блок ${i + 1}/${batches.length}, цель ≈${batch.targetWords} слов (${result.via || 'нет ответа'}).`);
   }
-  const applied = applyValidatedRewrites(units, items);
+  const applied = applyValidatedRewrites(attemptedUnits, items);
   return {
     ...applied,
+    responseComplete: complete,
     complete: complete && applied.failures.length === 0,
     calls: batches.length,
+    attemptedIds: attemptedUnits.map(unit => String(unit.gid)),
+    deferredCalls: Math.max(0, allBatches.length - batches.length),
     vias: uniqueStrings(vias),
   };
 }
@@ -364,6 +401,205 @@ function chooseTighteningUnits(units, translations, sections, budgets, upperTarg
     if (covered >= excess) break;
   }
   return selected;
+}
+
+function addWriterStats(left, right) {
+  const out = {};
+  for (const key of ['rewritten', 'kept', 'omitted', 'rejected', 'missing']) {
+    out[key] = (Number(left && left[key]) || 0) + (Number(right && right[key]) || 0);
+  }
+  return out;
+}
+
+/**
+ * Re-run only sections that are still above their assigned budgets until the
+ * measured whole-site result reaches the accepted upper bound. The callback
+ * keeps this coordinator deterministic and unit-testable; production injects
+ * runWriter, while tests use a zero-cost fake editor.
+ */
+async function convergeToTarget(options) {
+  const o = options || {};
+  const units = Array.isArray(o.units) ? o.units : [];
+  const sections = Array.isArray(o.sections) ? o.sections : [];
+  const budgets = o.budgets || {};
+  const target = o.target || {};
+  const upper = Math.max(0, Number(target.upper) || 0);
+  const maxRounds = Math.max(1, Math.min(6, Math.round(Number(o.maxRounds) || MAX_TIGHTEN_ROUNDS)));
+  const maxCalls = Number.isFinite(Number(o.maxCalls))
+    ? Math.max(1, Math.round(Number(o.maxCalls)))
+    : Number.POSITIVE_INFINITY;
+  const rewriteRound = o.rewriteRound;
+  const translations = { ...(o.translations || {}) };
+  const knownIds = new Set(units.map(unit => String(unit.gid)));
+  const unresolved = new Map();
+  const attemptFailures = [];
+  for (const failure of o.initialFailures || []) {
+    const id = String(failure && failure.id || `initial-${unresolved.size}`);
+    if (knownIds.has(id)) unresolved.set(id, failure);
+  }
+
+  let finalWords = countCandidateWords(units, translations);
+  let totalCalls = 0;
+  let stats = { rewritten: 0, kept: 0, omitted: 0, rejected: 0, missing: 0 };
+  let responsesComplete = o.initialResponseComplete !== false;
+  const vias = [];
+  const rounds = [];
+  let stopReason = finalWords <= upper ? 'target-met' : 'max-rounds';
+
+  if (typeof rewriteRound !== 'function') {
+    return {
+      translations,
+      finalWords,
+      targetMet: finalWords <= upper,
+      stopReason: finalWords <= upper ? 'target-met' : 'missing-writer',
+      rounds,
+      calls: totalCalls,
+      stats,
+      vias,
+      failures: [...unresolved.values()],
+      attemptFailures,
+      responsesComplete,
+      complete: writerStageComplete({
+        responseComplete: responsesComplete,
+        validationFailures: [...unresolved.values()],
+        finalWords,
+        upperTarget: upper,
+      }),
+    };
+  }
+
+  for (let round = 1; finalWords > upper && round <= maxRounds; round++) {
+    if (totalCalls >= maxCalls) {
+      stopReason = 'call-limit';
+      break;
+    }
+    const selected = chooseTighteningUnits(units, translations, sections, budgets, upper);
+    if (!selected.length) {
+      stopReason = 'no-candidates';
+      break;
+    }
+    const selectedIds = new Set(selected.map(unit => String(unit.gid)));
+    const selectedSectionIds = new Set(selected.map(unit => unit.sectionId));
+    const currentUnits = selected.map(unit => {
+      const text = Object.prototype.hasOwnProperty.call(translations, unit.gid)
+        ? translations[unit.gid]
+        : unit.text;
+      return { ...unit, text, words: countWords(text) };
+    }).filter(unit => String(unit.text || '').trim());
+    const currentSections = sections.filter(section => selectedSectionIds.has(section.sectionId));
+    const beforeWords = finalWords;
+    const selectedWords = currentUnits.reduce((sum, unit) => sum + unit.words, 0);
+    const unselectedWords = Math.max(0, beforeWords - selectedWords);
+    const selectedTarget = Math.max(0, (Number(target.effectiveTarget) || upper) - unselectedWords);
+    const currentSectionDescriptors = currentSections.map(section => {
+      const currentSourceWords = currentUnits
+        .filter(unit => unit.sectionId === section.sectionId)
+        .reduce((sum, unit) => sum + unit.words, 0);
+      return {
+        ...section,
+        sourceWords: currentSourceWords,
+        minimumWords: Math.min(currentSourceWords, Math.max(0, Number(section.minimumWords) || 0)),
+      };
+    });
+    const currentBudgets = allocateSectionBudgets(currentSectionDescriptors, selectedTarget).budgets;
+    const remainingCalls = Number.isFinite(maxCalls) ? Math.max(0, maxCalls - totalCalls) : undefined;
+    const result = await rewriteRound({
+      round,
+      units: currentUnits,
+      sections: currentSections,
+      budgets: currentBudgets,
+      beforeWords,
+      target,
+      remainingCalls,
+    });
+
+    const attemptedIds = new Set(
+      Array.isArray(result && result.attemptedIds)
+        ? result.attemptedIds.map(String).filter(id => selectedIds.has(id))
+        : selectedIds,
+    );
+    for (const id of attemptedIds) unresolved.delete(id);
+    const failedIds = new Set();
+    for (const failure of result && result.failures || []) {
+      const tagged = { ...failure, round: `tighten-${round}` };
+      const failureId = String(tagged.id || `tighten-${round}-${unresolved.size}`);
+      failedIds.add(failureId);
+      if (knownIds.has(failureId)) unresolved.set(failureId, tagged);
+      attemptFailures.push(tagged);
+    }
+    for (const id of attemptedIds) {
+      if (failedIds.has(id)) continue;
+      if (!Object.prototype.hasOwnProperty.call(result && result.translations || {}, id)) continue;
+      const currentText = Object.prototype.hasOwnProperty.call(translations, id)
+        ? translations[id]
+        : (units.find(unit => String(unit.gid) === id) || {}).text;
+      const proposedText = String(result.translations[id] == null ? '' : result.translations[id]);
+      const currentCount = countWords(currentText);
+      const proposedCount = countWords(proposedText);
+      if (proposedCount < currentCount) {
+        translations[id] = proposedText;
+      } else if (proposedText !== String(currentText == null ? '' : currentText)) {
+        const failure = { id, reasons: ['non-shortening-result'], round: `tighten-${round}` };
+        unresolved.set(id, failure);
+        attemptFailures.push(failure);
+      }
+    }
+
+    const usedCalls = Math.max(0, Number(result && result.calls) || 0);
+    totalCalls += usedCalls;
+    const roundResponseComplete = result && Object.prototype.hasOwnProperty.call(result, 'responseComplete')
+      ? result.responseComplete
+      : result && result.complete;
+    responsesComplete = combineWriterResponses(responsesComplete, roundResponseComplete);
+    stats = addWriterStats(stats, result && result.stats);
+    vias.push(...(result && result.vias || []));
+    finalWords = countCandidateWords(units, translations);
+    const removed = Math.max(0, beforeWords - finalWords);
+    rounds.push({
+      round,
+      beforeWords,
+      afterWords: finalWords,
+      removedWords: removed,
+      calls: usedCalls,
+      complete: result && result.complete === true,
+      failures: (result && result.failures || []).length,
+    });
+
+    if (finalWords <= upper) {
+      stopReason = 'target-met';
+      break;
+    }
+    if (totalCalls >= maxCalls) {
+      stopReason = 'call-limit';
+      break;
+    }
+    const meaningfulProgress = Math.max(5, Math.ceil(beforeWords * 0.01));
+    if (removed < meaningfulProgress) {
+      stopReason = 'no-progress';
+      break;
+    }
+    if (round === maxRounds) stopReason = 'max-rounds';
+  }
+
+  return {
+    translations,
+    finalWords,
+    targetMet: finalWords <= upper,
+    stopReason,
+    rounds,
+    calls: totalCalls,
+    stats,
+    vias: uniqueStrings(vias),
+    failures: [...unresolved.values()],
+    attemptFailures,
+    responsesComplete,
+    complete: writerStageComplete({
+      responseComplete: responsesComplete,
+      validationFailures: [...unresolved.values()],
+      finalWords,
+      upperTarget: upper,
+    }),
+  };
 }
 
 function protectedFingerprints(units) {
@@ -587,6 +823,7 @@ async function runJob(job) {
     let translations = Object.fromEntries(units.map(unit => [unit.gid, unit.text]));
     let writerStats = { rewritten: 0, kept: units.length, omitted: 0, rejected: 0, missing: 0 };
     let writerCalls = 0;
+    let writerResponsesComplete = true;
     let audit = {
       verdict: 'ok',
       coverageOk: true,
@@ -622,41 +859,108 @@ async function runJob(job) {
       budgetResult = allocateSectionBudgets(sections, target.effectiveTarget);
 
       log(id, 'step', 'Opus сокращает смысловые блоки; каждый ответ проходит детерминированную проверку…');
-      const written = await runWriter(units, sections, budgetResult.budgets, plan, job.params, id, 'Редактор');
+      const written = await runWriter(
+        units,
+        sections,
+        budgetResult.budgets,
+        plan,
+        job.params,
+        id,
+        'Редактор',
+        {
+          hardTarget: true,
+          wholeSiteTarget: target.effectiveTarget,
+          wholeSiteUpper: target.upper,
+          currentWords: sourceWords,
+          convergenceRound: 0,
+        },
+      );
       translations = written.translations;
       writerStats = written.stats;
       writerCalls += written.calls;
-      report.validationFailures.push(...written.failures.map(failure => ({ ...failure, round: 'writer' })));
-      report.stages.writer = written.complete;
+      writerResponsesComplete = combineWriterResponses(writerResponsesComplete, written.responseComplete);
+      const initialFailures = written.failures.map(failure => ({ ...failure, round: 'writer' }));
+      report.validationAttempts = [...initialFailures];
 
       let candidateWords = countCandidateWords(units, translations);
       if (candidateWords > target.upper) {
-        const selected = chooseTighteningUnits(units, translations, sections, budgetResult.budgets, target.upper);
-        if (selected.length) {
-          log(id, 'step', `Текст пока длиннее допуска (${candidateWords} слов). Уплотняем низкоприоритетные повторы ещё один раз…`);
-          const tightenedSections = sections.filter(section => selected.some(unit => unit.sectionId === section.sectionId));
-          const currentSelected = selected.filter(unit => String(unit.text || '').trim());
-          const tightened = await runWriter(
-            currentSelected,
-            tightenedSections,
-            budgetResult.budgets,
-            plan,
-            job.params,
-            id,
-            'Уплотнение',
-          );
-          for (const [gid, text] of Object.entries(tightened.translations)) translations[gid] = text;
-          writerCalls += tightened.calls;
-          report.validationFailures.push(...tightened.failures.map(failure => ({ ...failure, round: 'tighten' })));
-          report.stages.writer = report.stages.writer && tightened.complete;
-          writerStats = {
-            rewritten: writerStats.rewritten + tightened.stats.rewritten,
-            kept: writerStats.kept + tightened.stats.kept,
-            omitted: writerStats.omitted + tightened.stats.omitted,
-            rejected: writerStats.rejected + tightened.stats.rejected,
-            missing: writerStats.missing + tightened.stats.missing,
-          };
+        const callLimit = tighteningCallLimit();
+        const convergence = await convergeToTarget({
+          units,
+          translations,
+          sections,
+          budgets: budgetResult.budgets,
+          target,
+          maxRounds: MAX_TIGHTEN_ROUNDS,
+          maxCalls: callLimit,
+          initialFailures,
+          initialResponseComplete: writerResponsesComplete,
+          rewriteRound: async ({
+            round,
+            units: selected,
+            sections: selectedSections,
+            budgets: roundBudgets,
+            beforeWords,
+            remainingCalls,
+          }) => {
+            log(
+              id,
+              'step',
+              `Текст длиннее допуска (${beforeWords} слов). Контрольное уплотнение ${round}/${MAX_TIGHTEN_ROUNDS} до ≤${target.upper} слов…`,
+            );
+            return runWriter(
+              selected,
+              selectedSections,
+              roundBudgets,
+              plan,
+              job.params,
+              id,
+              `Уплотнение ${round}`,
+              {
+                hardTarget: true,
+                wholeSiteTarget: target.effectiveTarget,
+                wholeSiteUpper: target.upper,
+                currentWords: beforeWords,
+                convergenceRound: round,
+                maxCalls: remainingCalls,
+              },
+            );
+          },
+        });
+        translations = convergence.translations;
+        candidateWords = convergence.finalWords;
+        writerCalls += convergence.calls;
+        writerStats = addWriterStats(writerStats, convergence.stats);
+        writerResponsesComplete = convergence.responsesComplete;
+        report.validationAttempts.push(...convergence.attemptFailures);
+        report.validationFailures = convergence.failures;
+        report.convergence = {
+          targetMet: convergence.targetMet,
+          stopReason: convergence.stopReason,
+          callLimit,
+          calls: convergence.calls,
+          rounds: convergence.rounds,
+        };
+        report.stages.writer = writerStageComplete({
+          responseComplete: writerResponsesComplete,
+          validationFailures: report.validationFailures,
+          finalWords: convergence.finalWords,
+          upperTarget: target.upper,
+        });
+        if (convergence.targetMet) {
+          log(id, 'progress', `Целевой диапазон достигнут за ${convergence.rounds.length} контрольных прохода: ${candidateWords} слов.`);
+        } else {
+          log(id, 'warn', `После ${convergence.rounds.length} контрольных прохода осталось ${candidateWords} слов; причина остановки: ${convergence.stopReason}.`);
         }
+      } else {
+        report.validationFailures = initialFailures;
+        report.convergence = { targetMet: true, stopReason: 'target-met', rounds: [] };
+        report.stages.writer = writerStageComplete({
+          responseComplete: writerResponsesComplete,
+          validationFailures: report.validationFailures,
+          finalWords: candidateWords,
+          upperTarget: target.upper,
+        });
       }
     } else {
       report.stages = { planner: true, writer: true, auditor: true };
@@ -676,6 +980,19 @@ async function runJob(job) {
       }
     }
 
+    const postApplyWords = countCandidateWords(units, translations);
+    if (preliminary.requestedTarget < sourceWords && postApplyWords > target.upper
+        && (!report.convergence || report.convergence.targetMet)) {
+      report.convergence = {
+        ...(report.convergence || {}),
+        targetMet: false,
+        stopReason: 'post-apply-drift',
+        afterApplyWords: postApplyWords,
+      };
+      report.stages.writer = false;
+      log(id, 'warn', `После защитного отката файла объём вырос до ${postApplyWords} слов; результат оставлен для проверки, сайт не ломаем.`);
+    }
+
     let candidateUnits = candidateUnitsFromMap(units, translations);
     if (preliminary.requestedTarget < sourceWords) {
       log(id, 'step', 'GPT‑5.5 независимо сравнивает сокращённый текст с оригиналом…');
@@ -689,6 +1006,7 @@ async function runJob(job) {
         const repairUnits = units.filter(unit => affectedSections.has(unit.sectionId));
         const repairSections = sections.filter(section => affectedSections.has(section.sectionId));
         if (repairUnits.length) {
+          const beforeRepairWords = countCandidateWords(units, translations);
           log(id, 'step', `Аудитор нашёл ${audit.issues.length} смысловых замечаний. Opus исправляет только затронутые блоки…`);
           const repaired = await runWriter(
             repairUnits,
@@ -701,8 +1019,14 @@ async function runJob(job) {
             issueNotes(audit),
           );
           writerCalls += repaired.calls;
-          report.validationFailures.push(...repaired.failures.map(failure => ({ ...failure, round: 'audit-repair' })));
-          report.stages.writer = report.stages.writer && repaired.complete;
+          writerResponsesComplete = combineWriterResponses(writerResponsesComplete, repaired.responseComplete);
+          const repairAttempted = new Set(repaired.attemptedIds || []);
+          const repairFailures = repaired.failures.map(failure => ({ ...failure, round: 'audit-repair' }));
+          report.validationFailures = report.validationFailures
+            .filter(failure => !repairAttempted.has(String(failure && failure.id)));
+          report.validationFailures.push(...repairFailures);
+          report.validationAttempts = report.validationAttempts || [];
+          report.validationAttempts.push(...repairFailures);
 
           const proposed = { ...translations, ...repaired.translations };
           const affectedFiles = uniqueStrings(repairUnits.map(unit => unit.relpath));
@@ -720,6 +1044,26 @@ async function runJob(job) {
             }
           }
           candidateUnits = candidateUnitsFromMap(units, translations);
+          const afterRepairWords = countCandidateWords(units, translations);
+          report.stages.writer = writerStageComplete({
+            responseComplete: writerResponsesComplete,
+            validationFailures: report.validationFailures,
+            finalWords: afterRepairWords,
+            upperTarget: target.upper,
+          });
+          if (beforeRepairWords <= target.upper && afterRepairWords > target.upper) {
+            report.convergence = {
+              ...(report.convergence || {}),
+              targetMet: false,
+              stopReason: 'audit-target-conflict',
+              afterAuditRepairWords: afterRepairWords,
+            };
+            report.stages.writer = false;
+            log(id, 'warn', `Смысловой ремонт увеличил текст до ${afterRepairWords} слов — выше допуска ${target.upper}; требуется проверка.`);
+          } else if (afterRepairWords <= target.upper && report.convergence) {
+            report.convergence.targetMet = true;
+            report.convergence.stopReason = 'target-met-after-audit-repair';
+          }
           log(id, 'step', 'GPT‑5.5 повторно проверяет исправленные смысловые блоки…');
           audited = await runIndependentAudit(units, candidateUnits, plan, job.params, id);
           audit = audited.audit;
@@ -817,6 +1161,10 @@ module.exports = {
   sectionDescriptors,
   buildWriterBatches,
   distributeBudget,
+  convergeToTarget,
+  tighteningCallLimit,
+  writerStageComplete,
+  combineWriterResponses,
   integritySnapshot,
   verifyIntegrity,
 };

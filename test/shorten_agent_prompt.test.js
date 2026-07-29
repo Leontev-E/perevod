@@ -53,6 +53,48 @@ test('writer prompt enforces a section budget without inventing or weakening fac
   assert.match(prompt, /"canOmit": false/, 'the writer must see the same omit constraint as the validator');
 });
 
+test('convergence writer receives a hard measured limit and prior miss context', () => {
+  const prompt = prompts.buildRewritePrompt(units, {
+    corePromise: 'Core promise',
+    readerAction: 'Submit the form',
+    repetitionUnitIds: ['index.html::t2'],
+  }, {
+    sectionId: 'index.html::1',
+    targetWords: 80,
+    hardTarget: true,
+    currentWords: 1905,
+    wholeSiteTarget: 1083,
+    wholeSiteUpper: 1138,
+    convergenceRound: 2,
+  });
+
+  assert.match(prompt, /1905/);
+  assert.match(prompt, /1083/);
+  assert.match(prompt, /1138/);
+  assert.match(prompt, /обязател|mandatory|hard limit/i);
+  assert.match(prompt, /count|посчитай/i);
+  assert.match(prompt, /repetitionUnitIds|повтор/i);
+  assert.match(prompt, /keep.*byte-for-byte|keep.*дослов/i);
+});
+
+test('writer omit capability matches the deterministic validator for protected tokens', () => {
+  const guardedUnits = [
+    { gid: 'n', ctx: 'p', kind: 'text', text: 'Результат подтверждён за 30 дней.', sectionId: 's' },
+    { gid: 'u', ctx: 'p', kind: 'text', text: 'Подробности доступны на https://example.com/path', sectionId: 's' },
+    { gid: 'p', ctx: 'p', kind: 'text', text: 'Персональное предложение для {{name}} уже готово.', sectionId: 's' },
+    { gid: 'r', ctx: 'p', kind: 'text', text: 'Это обычный повтор без новых фактов.', sectionId: 's' },
+  ];
+  const prompt = prompts.buildRewritePrompt(guardedUnits, {}, {
+    sectionId: 's',
+    targetWords: 10,
+  });
+
+  for (const id of ['n', 'u', 'p']) {
+    assert.match(prompt, new RegExp(`"id": "${id}"[\\s\\S]{0,180}"canOmit": false`));
+  }
+  assert.match(prompt, /"id": "r"[\s\S]{0,180}"canOmit": true/);
+});
+
 test('tool schemas constrain every supplied section and rewrite ID', () => {
   assert.equal(typeof prompts.buildPlanSchema, 'function');
   assert.equal(typeof prompts.buildRewriteSchema, 'function');
@@ -96,6 +138,21 @@ test('independent-auditor prompt compares source and candidate for lost meaning'
   assert.match(prompt, /untrusted source data/i);
 });
 
+test('independent-auditor prompt requires Russian for every human-readable field', () => {
+  const prompt = prompts.buildAuditPrompt(
+    [{ gid: 'u1', text: 'Исходное утверждение.' }],
+    [{ gid: 'u1', text: 'Краткое утверждение.' }],
+    { corePromise: 'Обещание' },
+    {},
+  );
+
+  assert.match(prompt, /русск/i);
+  assert.match(prompt, /все человекочитаемые поля/i);
+  assert.match(prompt, /summary/);
+  assert.match(prompt, /problem/);
+  assert.match(prompt, /requiredRepair/);
+});
+
 test('normalizers reject incomplete plans, unknown rewrite IDs and inconsistent audits', () => {
   assert.equal(typeof prompts.normalizePlan, 'function');
   assert.equal(typeof prompts.normalizeRewrites, 'function');
@@ -137,6 +194,39 @@ test('normalizers reject incomplete plans, unknown rewrite IDs and inconsistent 
   }, units.map((unit) => unit.gid));
   assert.equal(audited.audit.verdict, 'review');
   assert.equal(audited.audit.coverageOk, false);
+});
+
+test('audit normalizer replaces a fully English provider summary with a safe Russian summary', () => {
+  const audited = prompts.normalizeAudit({
+    verdict: 'ok',
+    coverageOk: true,
+    coreMessagePreserved: true,
+    persuasionPreserved: true,
+    factualFidelity: true,
+    issues: [],
+    repairUnitIds: [],
+    summary: 'Candidate preserves the material origin story, claims, proof, and offer conditions.',
+  }, ['u1']);
+
+  assert.equal(audited.complete, true);
+  assert.match(audited.audit.summary, /[А-Яа-яЁё]/);
+  assert.doesNotMatch(audited.audit.summary, /Candidate preserves/i);
+});
+
+test('audit normalizer rejects a mostly English summary with one Cyrillic token', () => {
+  const audited = prompts.normalizeAudit({
+    verdict: 'ok',
+    coverageOk: true,
+    coreMessagePreserved: true,
+    persuasionPreserved: true,
+    factualFidelity: true,
+    issues: [],
+    repairUnitIds: [],
+    summary: 'Candidate preserves Дильноза origin story, mechanism, claims, proof, and offer conditions.',
+  }, ['u1']);
+
+  assert.match(audited.audit.summary, /[А-Яа-яЁё]/);
+  assert.doesNotMatch(audited.audit.summary, /Candidate preserves/i);
 });
 
 test('forced Claude tool calls do not enable incompatible extended thinking', () => {
@@ -214,6 +304,165 @@ test('planner falls back to a schema-forced GPT tool instead of free-form JSON',
     assert.equal(calls[1].schema.properties.rewrites.minItems, 2);
     assert.equal(rewritten.via, 'gpt-tool');
     assert.equal(rewritten.complete, true);
+  } finally {
+    if (realKie) require.cache[kiePath] = realKie;
+    else delete require.cache[kiePath];
+    if (realAgent) require.cache[agentPath] = realAgent;
+    else delete require.cache[agentPath];
+  }
+});
+
+test('writer falls back when a structurally complete response fails deterministic content safety', { concurrency: false }, async () => {
+  const kiePath = require.resolve('../src/kie');
+  const agentPath = require.resolve('../src/agents/shortenAgent');
+  const realKie = require.cache[kiePath];
+  const realAgent = require.cache[agentPath];
+  let gptCalls = 0;
+
+  require.cache[kiePath] = {
+    exports: {
+      claudeToolJson: async () => ({
+        obj: {
+          rewrites: [
+            { id: 'index.html::t1', action: 'rewrite', text: 'Shortened text without the protected number.' },
+            { id: 'index.html::t2', action: 'omit', text: '' },
+          ],
+        },
+        stopReason: 'tool_use',
+      }),
+      gptToolJson: async () => {
+        gptCalls++;
+        return {
+          obj: {
+            rewrites: [
+              { id: 'index.html::t1', action: 'rewrite', text: 'Exact fact: 30 days.' },
+              { id: 'index.html::t2', action: 'omit', text: '' },
+            ],
+          },
+          via: 'tool',
+        };
+      },
+      orchestrateJson: async () => ({ obj: null, via: 'none' }),
+    },
+  };
+  delete require.cache[agentPath];
+
+  try {
+    const mockedAgent = require(agentPath);
+    const result = await mockedAgent.rewriteBatch(units, {
+      corePromise: 'Promise',
+      readerAction: 'Order',
+    }, {
+      sectionId: 'index.html::1',
+      targetWords: 12,
+    });
+
+    assert.equal(gptCalls, 1, 'unsafe Claude output must not bypass the GPT fallback');
+    assert.equal(result.via, 'gpt-tool');
+    assert.equal(result.complete, true);
+  } finally {
+    if (realKie) require.cache[kiePath] = realKie;
+    else delete require.cache[kiePath];
+    if (realAgent) require.cache[agentPath] = realAgent;
+    else delete require.cache[agentPath];
+  }
+});
+
+test('auditor uses the forced audit schema and safely rejects an incomplete tool result', { concurrency: false }, async () => {
+  const kiePath = require.resolve('../src/kie');
+  const agentPath = require.resolve('../src/agents/shortenAgent');
+  const realKie = require.cache[kiePath];
+  const realAgent = require.cache[agentPath];
+  let forcedArgs = null;
+  let freeFormCalls = 0;
+
+  require.cache[kiePath] = {
+    exports: {
+      gptToolJson: async (args) => {
+        forcedArgs = args;
+        return {
+          obj: {
+            verdict: 'ok',
+            coverageOk: true,
+            coreMessagePreserved: true,
+            persuasionPreserved: true,
+            factualFidelity: true,
+            summary: 'Looks fine.',
+          },
+          via: 'tool',
+        };
+      },
+      gptJson: async () => {
+        freeFormCalls += 1;
+        return { obj: null };
+      },
+    },
+  };
+  delete require.cache[agentPath];
+
+  try {
+    const mockedAgent = require(agentPath);
+    const result = await mockedAgent.auditSite(
+      [{ gid: 'u1', text: 'Исходный текст.' }],
+      [{ gid: 'u1', text: 'Сокращённый текст.' }],
+      { corePromise: 'Обещание' },
+      {},
+    );
+
+    assert.ok(forcedArgs, 'auditSite must call gptToolJson');
+    assert.equal(forcedArgs.toolName, 'emit_shortening_audit');
+    assert.deepEqual(forcedArgs.schema, mockedAgent.AUDIT_SCHEMA);
+    assert.equal(freeFormCalls, 0, 'an incomplete audit must fail closed, not fall back to free-form JSON');
+    assert.equal(result.complete, false);
+    assert.equal(result.audit.verdict, 'review');
+    assert.equal(result.audit.coverageOk, false);
+    assert.match(result.audit.summary, /[А-Яа-яЁё]/);
+  } finally {
+    if (realKie) require.cache[kiePath] = realKie;
+    else delete require.cache[kiePath];
+    if (realAgent) require.cache[agentPath] = realAgent;
+    else delete require.cache[agentPath];
+  }
+});
+
+test('auditor rejects schema-shaped JSON returned as plain text instead of a forced tool call', { concurrency: false }, async () => {
+  const kiePath = require.resolve('../src/kie');
+  const agentPath = require.resolve('../src/agents/shortenAgent');
+  const realKie = require.cache[kiePath];
+  const realAgent = require.cache[agentPath];
+
+  require.cache[kiePath] = {
+    exports: {
+      gptToolJson: async () => ({
+        obj: {
+          verdict: 'ok',
+          coverageOk: true,
+          coreMessagePreserved: true,
+          persuasionPreserved: true,
+          factualFidelity: true,
+          issues: [],
+          repairUnitIds: [],
+          summary: 'Смысл и аргументация полностью сохранены.',
+        },
+        via: 'text',
+      }),
+    },
+  };
+  delete require.cache[agentPath];
+
+  try {
+    const mockedAgent = require(agentPath);
+    const result = await mockedAgent.auditSite(
+      [{ gid: 'u1', text: 'Исходный текст.' }],
+      [{ gid: 'u1', text: 'Сокращённый текст.' }],
+      { corePromise: 'Обещание' },
+      {},
+    );
+
+    assert.equal(result.complete, false);
+    assert.equal(result.audit.verdict, 'review');
+    assert.equal(result.audit.coverageOk, false);
+    assert.match(result.via, /rejected|none/i);
   } finally {
     if (realKie) require.cache[kiePath] = realKie;
     else delete require.cache[kiePath];

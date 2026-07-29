@@ -47,6 +47,8 @@ test('shortening job page and result renderer show copy-specific metrics', () =>
   assert.match(html, /finalWords/);
   assert.match(html, /reductionPercent/);
   assert.match(html, /audit/);
+  assert.match(html, /function russianAuditSummary/);
+  assert.match(html, /russianAuditSummary\(qa\.summary,qa\)/);
 });
 
 test('server wires authenticated shortening routes to a separate pipeline', () => {
