@@ -28,6 +28,13 @@ const {
   hasFormFactorSignal,
   enforceFormFactorSignoff,
 } = require('./formfactor');
+const {
+  adaptJsDates,
+  adaptInlineScriptDates,
+  hasDateLocalizationSignal,
+  mergeDateLocalizationReport,
+  enforceDateSignoff,
+} = require('./dateLocalization');
 
 function log(id, type, msg, extra) { jobsStore.emit(id, Object.assign({ type, msg }, extra)); }
 
@@ -94,7 +101,8 @@ async function runJob(job) {
       // (e.g. doors.js holds only `discount="99%"`; a php form with only a country
       // <select>). Skip truly irrelevant zero-unit files to save work.
       const needsPost = /\d\s*%|discount|sale|скидк|rabat|price|цена|initialCountry|country|phone|тел/i.test(read.text)
-        || (!!job.params.offerForm && hasFormFactorSignal(read.text));
+        || (!!job.params.offerForm && hasFormFactorSignal(read.text))
+        || (['js', 'html', 'php'].includes(proc.type) && hasDateLocalizationSignal(read.text));
       if (nUnits === 0 && !needsPost) continue;
       const units = (proc.units || []).map(u => {
         const gid = 'g' + (gidCounter++);
@@ -384,11 +392,13 @@ async function runJob(job) {
       images: report.images.map(i => ({ f: i.relpath, changed: i.changed })),
       missing: missing.length,
       consistency: report.consistency || null,
-      formFactor: report.formFactor || null
+      formFactor: report.formFactor || null,
+      dateLocalization: report.dateLocalization || null
     };
     let signoff = await controller.finalSignoff(summary);
     signoff = enforceFormFactorSignoff(signoff, report.formFactor);
     signoff = enforceGeoSignoff(signoff, report.geoPostflight);
+    signoff = enforceDateSignoff(signoff, report.dateLocalization);
 
     report.totals = {
       textFiles: perFile.length,
@@ -396,7 +406,9 @@ async function runJob(job) {
       missing: missing.length,
       filesRolledBack: report.files.filter(f => f.rolledBack).length,
       imagesChanged: report.images.filter(i => i.changed).length,
-      imagesTotal: imageFiles.length
+      imagesTotal: imageFiles.length,
+      monthTablesLocalized: (report.dateLocalization && report.dateLocalization.localizedTables) || 0,
+      monthTablesUnresolved: (report.dateLocalization && report.dateLocalization.unresolved) || 0
     };
     job.result = {
       zip: `/download/${id}`,
@@ -606,6 +618,39 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
     if (np.hits) { applied.content = np.content; log(id, 'progress', `Free-режим: промо-скидки → 100% в ${pf.relpath} (${np.hits})`); }
   }
 
+  // Month tables and explicit browser date locales are code, not ordinary
+  // translatable prose. Localize them deterministically after promo edits and
+  // accept only JavaScript that still parses.
+  if (pf.type === 'js') {
+    const dates = adaptJsDates(applied.content, params);
+    report.dateLocalization = mergeDateLocalizationReport(report.dateLocalization, dates, pf.relpath);
+    if (dates.edits) {
+      applied.content = dates.code;
+      rec.dateEdits = dates.edits;
+      log(id, 'progress', `Даты ${pf.relpath}: локализовано таблиц месяцев ${dates.localizedTables}, правок ${dates.edits}`);
+    } else if (dates.unresolved) {
+      log(id, 'warn', `Даты ${pf.relpath}: не удалось безопасно локализовать календарных блоков ${dates.unresolved}`);
+    }
+  } else if (pf.type === 'html' || pf.type === 'php') {
+    const beforeDates = applied.content;
+    const dates = adaptInlineScriptDates(applied.content, params);
+    if (dates.edits && compareStructure(beforeDates, dates.content, pf.type).ok) {
+      applied.content = dates.content;
+      rec.dateEdits = dates.edits;
+      log(id, 'progress', `Даты ${pf.relpath}: локализовано inline-таблиц месяцев ${dates.localizedTables}, правок ${dates.edits}`);
+    } else if (dates.edits) {
+      dates.unresolved += Math.max(1, dates.localizedTables);
+      dates.localizedTables = 0;
+      dates.localeEdits = 0;
+      dates.connectorEdits = 0;
+      dates.edits = 0;
+      log(id, 'warn', `Даты ${pf.relpath}: правка inline-скрипта отклонена проверкой структуры`);
+    } else if (dates.unresolved) {
+      log(id, 'warn', `Даты ${pf.relpath}: не удалось безопасно локализовать календарных блоков ${dates.unresolved}`);
+    }
+    report.dateLocalization = mergeDateLocalizationReport(report.dateLocalization, dates, pf.relpath);
+  }
+
   // geo-adapt the lead form (country <select> default, phone prefix, hidden
   // country) — intentional structural edit, after the translation gate.
   if (pf.type === 'html' || pf.type === 'php') {
@@ -645,9 +690,9 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
     fs.copyFileSync(pf.abspath, bpath);
   } catch { /* noop */ }
   files.writeTextFile(pf.abspath, applied.content, pf.enc);
-  rec.changed = changed;
+  rec.changed = Math.max(changed, 1);
   if (applied.failures && applied.failures.length) log(id, 'warn', `${pf.relpath}: ${applied.failures.length} JS/JSON фрагм. не применены (safety)`);
-  log(id, 'file', `✓ ${pf.relpath}: переведено ${changed} фрагм.${rec.promoEdits ? ', промо-правок ' + rec.promoEdits : ''}${rec.controllerVerdict !== 'n/a' ? ' · ' + rec.controllerVerdict : ''}`);
+  log(id, 'file', `✓ ${pf.relpath}: переведено ${changed} фрагм.${rec.promoEdits ? ', промо-правок ' + rec.promoEdits : ''}${rec.dateEdits ? ', правок дат ' + rec.dateEdits : ''}${rec.controllerVerdict !== 'n/a' ? ' · ' + rec.controllerVerdict : ''}`);
   report.files.push(rec);
 }
 
