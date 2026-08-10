@@ -26,6 +26,31 @@ const PROTECTED_SCOPE_RE = new RegExp(
 );
 
 const UI_CONTEXT_RE = /^(?:button|input|select|option|textarea|label)(?:\[|$)/i;
+
+// Fragments whose removal breaks the landing's opening framing: hero/header
+// copy, headlines, pull-quotes, captions, leads. They MAY be rewritten shorter,
+// but must never be omitted entirely (the 2026-08-05 regression cut the whole
+// header because the budget allocator gave the small header section ~0 words).
+// Note: h1-h6 are already allowOmit:false in classifyUnit; this extends the
+// same protection to scopes that carry the meaning but aren't a heading tag.
+const NO_OMIT_SCOPE_RE = new RegExp(
+  String.raw`(?:^|[>.#_:-])(?:` +
+  [
+    'header', 'hero', 'masthead', 'top', 'banner', 'slider', 'carousel',
+    'title', 'headline', 'heading', 'subtitle', 'tagline', 'slogan',
+    'quote', 'blockquote', 'testimonial', 'lead', 'intro', 'byline',
+    'first-paragraph', 'top-block', 'top_block',
+  ].join('|') +
+  String.raw`)(?:$|[>.#_:-])`,
+  'i',
+);
+
+// Scope tokens that mark a fragment as part of the "cold open": these are the
+// first thing a visitor reads. Omitting them destroys the sales narrative even
+// if word count drops. (Also: `footer` is already in PROTECTED_SCOPE_RE.)
+function scopeIsStructuralCritical(unit) {
+  return NO_OMIT_SCOPE_RE.test(String(unit.scope || ''));
+}
 const PRICE_ONLY_RE = /^\s*(?:от\s+|from\s+)?(?:[$€£¥₽₴₸₺₾₹₫₦₱]\s*)?\d[\d\s.,]*(?:\s*(?:[$€£¥₽₴₸₺₾₹₫₦₱]|USD|EUR|RUB|UAH|KZT|UZS|TRY|PLN|RON|BGN|GEL|AMD|AZN|MDL|KGS|TJS|сом|сум|руб(?:\.|лей)?))?\s*$/iu;
 const DISCOUNT_WORD = String.raw`(?:скидк\p{L}*|discount\p{L}*|descuento\p{L}*|desconto\p{L}*|rabatt\p{L}*|sconto\p{L}*|rabat\p{L}*|reducere\p{L}*|indirim\p{L}*|chegirma\p{L}*|жеңілдік\p{L}*|знижк\p{L}*)`;
 const DISCOUNT_RE = new RegExp(`(?:${DISCOUNT_WORD}.{0,24}\\d[\\d.,]*\\s?%|\\d[\\d.,]*\\s?%.{0,24}${DISCOUNT_WORD})`, 'iu');
@@ -97,6 +122,9 @@ function classifyUnit(unit) {
   if (PRICE_ONLY_RE.test(text) || PRICE_LABEL_RE.test(text) || DISCOUNT_RE.test(text)
       || STOCK_RE.test(text) || TIME_WORD_RE.test(text) || TIMER_RE.test(text)) {
     return { action: 'protected', countInBudget: false, allowOmit: false, reason: 'commercial-ui-value' };
+  }
+  if (scopeIsStructuralCritical(unit)) {
+    return { action: 'rewrite', countInBudget: true, allowOmit: false, reason: 'structural-critical' };
   }
 
   if (u.kind === 'js' || u.kind === 'json') {

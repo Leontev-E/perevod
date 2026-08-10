@@ -60,8 +60,22 @@ function emit(id, event) {
   job.updatedAt = Date.now();
   const bus = buses.get(id);
   if (bus) bus.emit('event', ev);
-  // persist lightly (not every tick to disk would be heavy; persist on meaningful events)
-  if (['step', 'done', 'error', 'status'].includes(event.type)) persist(job);
+  // Heartbeats are persisted so a long provider request remains visibly alive
+  // after browser reconnects and during server-side diagnostics.
+  if (['step', 'done', 'error', 'status', 'heartbeat'].includes(event.type)) persist(job);
+}
+
+function startHeartbeat(id, options = {}) {
+  const intervalMs = Math.max(5000, Number(options.intervalMs) || 10000);
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    const job = jobs.get(id);
+    if (!job || !ACTIVE.has(job.status)) return;
+    const elapsedSeconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    emit(id, { type: 'heartbeat', msg: `Обработка продолжается: ${elapsedSeconds} сек.`, elapsedSeconds });
+  }, intervalMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  return () => clearInterval(timer);
 }
 
 function setStatus(id, status, extra) {
@@ -94,7 +108,7 @@ function evictFromMemory() {
   if (jobs.size <= MAX_JOBS_IN_MEMORY) return;
   const inactive = [...jobs.values()]
     .filter(j => !ACTIVE.has(j.status))
-    .sort((a, b) => a.updatedAt - a.updatedAt);
+    .sort((a, b) => a.updatedAt - b.updatedAt);
   let removed = 0;
   for (const j of inactive) {
     if (jobs.size <= MAX_JOBS_IN_MEMORY) break;
@@ -139,4 +153,4 @@ function startGc() {
   // already does the same, so there is no graceful-shutdown regression.
 }
 
-module.exports = { createJob, getJob, emit, setStatus, subscribe, jobDir, persist, listJobs, evictFromMemory, evictExpiredFromDisk, startGc };
+module.exports = { createJob, getJob, emit, setStatus, subscribe, jobDir, persist, listJobs, startHeartbeat, evictFromMemory, evictExpiredFromDisk, startGc };

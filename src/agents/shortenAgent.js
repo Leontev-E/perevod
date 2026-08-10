@@ -115,6 +115,11 @@ function cleanUnit(unit) {
     canOmit: classification.action === 'rewrite'
       && classification.allowOmit === true
       && validateRewrite(unit, { action: 'omit', text: '' }).ok,
+    // Explicit signal for header/hero/quote/caption fragments: the model must
+    // keep their meaning and identity (rewrite shorter, never omit).
+    critical: classification.action === 'rewrite'
+      && classification.allowOmit === false
+      && classification.reason === 'structural-critical',
     text: String(unit.text || ''),
   };
 }
@@ -147,11 +152,12 @@ function buildRewriteSchema(units) {
   const schema = cloneSchema(REWRITE_SCHEMA);
   const unitIds = suppliedIds(units);
   const rewrites = schema.properties.rewrites;
-  rewrites.minItems = unitIds.length;
-  rewrites.maxItems = unitIds.length;
+  // NOTE: no minItems/maxItems here — (a) kie's /codex/v1/responses rejects
+  // strict schemas anyway (strict:false now), and (b) the deterministic
+  // normalizeRewrites/applyValidatedRewrites gate already enforces 1:1 coverage:
+  // a partial answer is applied, and the missing units are re-targeted by the
+  // tightening rounds instead of failing the whole batch.
   if (unitIds.length) rewrites.items.properties.id.enum = unitIds;
-  // strict Responses supports min/maxItems but not uniqueItems. Duplicate IDs
-  // are rejected deterministically by normalizeRewrites.
   return schema;
 }
 
@@ -199,7 +205,7 @@ Buyer preservation note (quoted JSON string):
 ${json(String(o.mustPreserve || '(none)'))}
 ${o.auditNotes ? `Independent-audit repair notes (quoted JSON string):\n${json(String(o.auditNotes))}` : ''}
 
-Return every supplied unit exactly once as {id, action, text}. action is rewrite, keep, or omit. For keep, copy the source text byte-for-byte. For omit, text must be empty and the fragment must be pure repetition with no unique fact. A unit with canOmit=false must NEVER use omit; shorten it with rewrite or preserve it with keep. Otherwise rewrite concisely in the source language and voice.
+Return every supplied unit exactly once as {id, action, text}. action is rewrite, keep, or omit. For keep, copy the source text byte-for-byte. For omit, text must be empty and the fragment must be pure repetition with no unique fact. A unit with canOmit=false must NEVER use omit; shorten it with rewrite or preserve it with keep. Units marked critical=true carry the opening message — keep their meaning and identity (a headline stays a headline, a byline stays a byline); never leave an empty slot at the top of the page. Otherwise rewrite concisely in the source language and voice.
 
 Do not invent claims, evidence, people, events, guarantees, dosage, urgency, or qualifications. Do not weaken or contradict the core promise. Preserve every material fact and qualification required by the editorial brief; remove repetition and non-material elaboration when needed. In every retained or rewritten unit preserve names, numbers in their original order, currencies, URLs, template placeholders, legal qualifications, and causal meaning exactly. Do not output HTML, Markdown, JavaScript, explanations, or unit IDs not supplied. Respect targetWords without filler.
 
@@ -396,10 +402,44 @@ function normalizeAudit(obj, unitIds) {
   return { audit, complete, errors: complete ? [] : ['incomplete-audit'] };
 }
 
-async function opusThenFallback({ system, prompt, schema, toolName, maxTokens, isComplete }) {
+async function opusThenFallback({ system, prompt, schema, toolName, maxTokens, isComplete, effort = 'high', timeoutMs }) {
   let partial = null;
+  let errors = [];
   const usable = (obj) => obj && typeof obj === 'object'
     && (typeof isComplete !== 'function' || isComplete(obj));
+  // GPT leg FIRST (2026-08-05): kie's /claude/v1/messages endpoint has been
+  // returning HTTP 500 for every Claude model for days (checked live), while
+  // /codex/v1/responses is healthy. Trying the dead Claude leg first only
+  // burns wall-clock. The Claude leg stays as a fallback for when the GPT leg
+  // fails or the endpoint recovers.
+  try {
+    const forced = await kie.gptToolJson({
+      instructions: system + ' Emit exactly one complete tool payload. Every required array item and supplied ID is mandatory.',
+      input: prompt,
+      toolName,
+      description: 'Emit the complete validated JSON result.',
+      schema,
+      model: cfg.kie.gptStrongModel || cfg.kie.gptModel,
+      effort,
+      // Retry transient kie failures (429/5xx): a single-shot call silently
+      // kills an entire batch. Verified 2026-08-05: blocks 3/4 failed with
+      // retries:0 while identical blocks passed — intermittent, not content.
+      // 150s default, not 240s: writer batches are capped at ~20 units and
+      // answer in well under a minute, so a batch still silent at 150s is
+      // stuck and failing fast leaves room for the retry. Callers with a
+      // genuinely large prompt (the planner: ~150k chars) pass their own,
+      // longer timeout — cutting them at 150s produced "неполный бриф".
+      retries: 1,
+      timeoutMs: timeoutMs || 150000,
+    });
+    if (forced.obj) {
+      if (usable(forced.obj)) return { obj: forced.obj, via: 'gpt-tool' };
+      partial = { obj: forced.obj, via: 'gpt-tool-incomplete' };
+    }
+  } catch (error) {
+    errors.push(`gpt-leg: ${String(error && error.message || error).slice(0, 200)}`);
+  }
+
   try {
     const result = await kie.claudeToolJson({
       system,
@@ -410,39 +450,44 @@ async function opusThenFallback({ system, prompt, schema, toolName, maxTokens, i
       model: cfg.kie.claudeArtifactModel || cfg.kie.claudeStrongModel,
       maxTokens,
       temperature: 0,
-      timeoutMs: 300000,
+      timeoutMs: 180000,
+      retries: 0,
     });
     if (result.obj && result.stopReason !== 'max_tokens') {
       if (usable(result.obj)) return { obj: result.obj, via: 'opus-tool' };
       partial = { obj: result.obj, via: 'opus-tool-incomplete' };
     }
-  } catch { /* GPT/Claude fallback below */ }
+  } catch (error) {
+    errors.push(`claude-leg: ${String(error && error.message || error).slice(0, 200)}`);
+  }
 
-  try {
-    const forced = await kie.gptToolJson({
-      instructions: system + ' Emit exactly one complete tool payload. Every required array item and supplied ID is mandatory.',
-      input: prompt,
-      toolName,
-      description: 'Emit the complete validated JSON result.',
-      schema,
-      effort: 'high',
-      retries: 1,
-    });
-    if (forced.obj) {
-      if (usable(forced.obj)) return { obj: forced.obj, via: 'gpt-tool' };
-      partial = { obj: forced.obj, via: 'gpt-tool-incomplete' };
-    }
-  } catch { /* legacy JSON fallback below */ }
+  const fallback = partial || { obj: null, via: 'none' };
+  return { ...fallback, errors };
+}
 
-  const fallback = await kie.orchestrateJson({
-    instructions: system
-      + ' Return only one complete JSON object matching this authoritative JSON Schema: '
-      + JSON.stringify(schema),
-    input: prompt,
-    effort: 'high',
-  });
-  if (fallback.obj) return { obj: fallback.obj, via: fallback.via || 'none' };
-  return partial || { obj: null, via: 'none' };
+// Split-and-retry: a batch that produced no usable payload (via 'none') is
+// split in half and retried, recursively, down to single units. Missing units
+// from a partial answer are NOT a failure — they are simply re-targeted later.
+async function rewriteBatchWithRetry(units, brief, options, depth = 0) {
+  const result = await rewriteBatch(units, brief, options);
+  if (result.rewrites && result.rewrites.length) return result;
+  if (units.length <= 1 || depth >= 3) return result;
+  // Halves run in parallel: a split is already the slow path, and serialising
+  // it doubled the worst-case latency of a failing batch.
+  const mid = Math.ceil(units.length / 2);
+  const [left, right] = await Promise.all([
+    rewriteBatchWithRetry(units.slice(0, mid), brief, options, depth + 1),
+    rewriteBatchWithRetry(units.slice(mid), brief, options, depth + 1),
+  ]);
+  const rewrites = [...(left.rewrites || []), ...(right.rewrites || [])];
+  const vias = [left.via, right.via].filter(Boolean);
+  return {
+    rewrites,
+    complete: Boolean(left.complete && right.complete),
+    via: vias.join('+') || 'none',
+    errors: [...(left.errors || []), ...(right.errors || [])],
+    retried: true,
+  };
 }
 
 async function planSite(units, options) {
@@ -453,10 +498,23 @@ async function planSite(units, options) {
     schema: buildPlanSchema(units),
     toolName: 'emit_shortening_plan',
     maxTokens: 8000,
+    effort: 'high',
+    // The planner reads the WHOLE site in one prompt (up to ~150k chars), so it
+    // needs far longer than a writer batch. Measured 2026-08-05: it returned at
+    // ~150s and the shared 150s cap cut it off -> "неполный бриф".
+    timeoutMs: 300000,
     isComplete: obj => normalizePlan(obj, units).complete,
   });
   return { ...normalizePlan(result.obj, units), via: result.via };
 }
+
+// Reasoning effort for the writer legs. Rewriting to a word budget is a
+// mechanical copy edit, not a reasoning problem, so this is the cheapest
+// wall-clock knob if the pipeline still runs long. Env-only: changing it needs
+// no rebuild, just `docker compose up -d`.
+const WRITER_EFFORT = ['low', 'medium', 'high', 'xhigh'].includes(process.env.SHORTEN_WRITER_EFFORT)
+  ? process.env.SHORTEN_WRITER_EFFORT
+  : 'high';
 
 async function rewriteBatch(units, brief, options) {
   const prompt = buildRewritePrompt(units, brief, options);
@@ -466,10 +524,14 @@ async function rewriteBatch(units, brief, options) {
     schema: buildRewriteSchema(units),
     toolName: 'emit_shortened_units',
     maxTokens: 12000,
+    effort: WRITER_EFFORT,
+    // NOTE: NOT all-or-nothing. A partial answer (some units validated, some
+    // missing/rejected) is accepted here — the deterministic gate and the
+    // tightening rounds handle the leftovers. isComplete is used only to
+    // distinguish a full answer from a partial one for reporting.
     isComplete: obj => {
       const normalized = normalizeRewrites(obj, units);
-      return normalized.complete
-        && applyValidatedRewrites(units, normalized.rewrites).failures.length === 0;
+      return normalized.complete;
     },
   });
   return { ...normalizeRewrites(result.obj, units), via: result.via };
@@ -518,5 +580,6 @@ module.exports = {
   normalizeAudit,
   planSite,
   rewriteBatch,
+  rewriteBatchWithRetry,
   auditSite,
 };

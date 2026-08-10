@@ -12,6 +12,7 @@ const { renderCheck, compareRenders } = require('./verify/render');
 const geoforms = require('./geoforms');
 const kie = require('./kie');
 const { applyDiscount, normalizePromoFree } = require('./discount');
+const { applyPriceConsistency, verifyPriceFiles, enforcePriceSignoff } = require('./priceConsistency');
 const { adaptJsPromo } = require('./agents/jsPromo');
 const textAgent = require('./agents/textAgent');
 const controller = require('./agents/controller');
@@ -45,12 +46,14 @@ async function runJob(job) {
   const backupDir = path.join(dir, 'originals');
   fs.mkdirSync(backupDir, { recursive: true });
   const report = { files: [], images: [], totals: {}, credits: 0 };
+  let stopHeartbeat = () => {};
 
   // Optional real product photo(s) of the new offer, uploaded by the buyer.
   const offerPhotos = loadOfferPhotos(path.join(dir, 'offer'));
 
   try {
     jobsStore.setStatus(id, 'running');
+    stopHeartbeat = jobsStore.startHeartbeat(id);
     log(id, 'step', 'Распаковка архива…');
     const siteRoot = extractZip(path.join(dir, 'upload.zip'), outDir);
     job.siteRoot = siteRoot;
@@ -281,6 +284,13 @@ async function runJob(job) {
       log(id, 'progress', `GEO, финальная проверка: чисто (${report.geoPostflight.rules} правил)`);
     }
 
+    report.priceConsistency = verifyPriceFiles(finalRawText, job.params);
+    if (report.priceConsistency.unresolved) {
+      log(id, 'warn', `Цены: осталось полей для проверки: ${report.priceConsistency.unresolved}.`);
+    } else if (report.priceConsistency.checked) {
+      log(id, 'progress', `Цены: проверено явных ценовых полей: ${report.priceConsistency.checked}, все значения согласованы.`);
+    }
+
     // ---- 6. images (Claude vision -> GPT Image 2 -> resize guard) ----
     // Only touch images actually referenced by the site (html/php/js/json/css),
     // so we don't spend credits on orphan export artifacts (e.g. _preview.png).
@@ -393,12 +403,14 @@ async function runJob(job) {
       missing: missing.length,
       consistency: report.consistency || null,
       formFactor: report.formFactor || null,
-      dateLocalization: report.dateLocalization || null
+      dateLocalization: report.dateLocalization || null,
+      priceConsistency: report.priceConsistency || null
     };
     let signoff = await controller.finalSignoff(summary);
     signoff = enforceFormFactorSignoff(signoff, report.formFactor);
     signoff = enforceGeoSignoff(signoff, report.geoPostflight);
     signoff = enforceDateSignoff(signoff, report.dateLocalization);
+    signoff = enforcePriceSignoff(signoff, report.priceConsistency);
 
     report.totals = {
       textFiles: perFile.length,
@@ -424,6 +436,8 @@ async function runJob(job) {
     jobsStore.setStatus(id, 'error', { statusMsg: String(e && e.message || e) });
     log(id, 'error', 'Ошибка: ' + (e && e.message || e));
     jobsStore.persist(job);
+  } finally {
+    stopHeartbeat();
   }
 }
 
@@ -664,6 +678,29 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
         } else { log(id, 'warn', `Гео-форма ${pf.relpath} изменила бы структуру — пропущена`); }
       }
     } catch (e) { log(id, 'warn', `Гео-форма ${pf.relpath}: ${e.message}`); }
+  }
+
+  // Deterministic price pass runs after translation, promo, date and GEO edits.
+  // It only touches explicit price slots and leaves ambiguous numbers for review.
+  {
+    const prices = applyPriceConsistency(applied.content, params);
+    if (prices.report.checked) {
+      const aggregate = report.priceConsistency || { enabled: true, checked: 0, changed: 0, currencySlots: 0, currencyChanged: 0, unresolved: 0, files: [] };
+      aggregate.enabled = true;
+      aggregate.checked += prices.report.checked;
+      aggregate.changed += prices.report.changed;
+      aggregate.currencySlots += prices.report.currencySlots;
+      aggregate.currencyChanged += prices.report.currencyChanged;
+      aggregate.unresolved += prices.report.ambiguous.length + prices.report.currencyChanged;
+      if (prices.report.ambiguous.length) aggregate.files.push({ file: pf.relpath, ambiguous: prices.report.ambiguous.slice(0, 10) });
+      report.priceConsistency = aggregate;
+      rec.priceEdits = prices.report.changed;
+      if (prices.changed) {
+        const safeStructure = (pf.type !== 'html' && pf.type !== 'php') || compareStructure(applied.content, prices.content, pf.type).ok;
+        if (safeStructure) applied.content = prices.content;
+        else log(id, 'warn', `Price pass ${pf.relpath}: structural check rejected the change.`);
+      }
+    }
   }
 
   // free-mode cleanup: a discount value split from its "%" (e.g. <span>100</span>%)

@@ -9,11 +9,20 @@ const settings = require('./settings');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function fetchJson(url, opts = {}, { retries = 3, timeoutMs = 120000 } = {}) {
+async function fetchJson(url, opts = {}, { retries = 3, timeoutMs = 120000, totalTimeoutMs = timeoutMs } = {}) {
   let lastErr;
+  const budgetMs = Math.max(1, Number(totalTimeoutMs) || Number(timeoutMs) || 120000);
+  const deadline = Date.now() + budgetMs;
+  const pause = async (ms) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error(`request deadline exceeded after ${budgetMs}ms: ${url}`);
+    await sleep(Math.min(ms, remaining));
+  };
   for (let attempt = 0; attempt <= retries; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    const t = setTimeout(() => ctrl.abort(), Math.max(1, Math.min(timeoutMs, remaining)));
     try {
       const res = await fetch(url, { ...opts, signal: ctrl.signal });
       clearTimeout(t);
@@ -23,7 +32,7 @@ async function fetchJson(url, opts = {}, { retries = 3, timeoutMs = 120000 } = {
       if (!res.ok) {
         // Retry on 429/5xx
         if ((res.status === 429 || res.status >= 500) && attempt < retries) {
-          await sleep(800 * (attempt + 1) + Math.floor(500 * (attempt + 1) * (0.5)));
+          await pause(800 * (attempt + 1) + Math.floor(500 * (attempt + 1) * 0.5));
           continue;
         }
         const err = new Error(`HTTP ${res.status} ${url} :: ${text.slice(0, 300)}`);
@@ -32,18 +41,18 @@ async function fetchJson(url, opts = {}, { retries = 3, timeoutMs = 120000 } = {
       }
       // Application-level error carried in a 200 body (kie: {code:500,msg:"Server exception"})
       if (json && typeof json.code === 'number' && json.code >= 500 && attempt < retries) {
-        await sleep(900 * (attempt + 1));
+        await pause(900 * (attempt + 1));
         continue;
       }
       return json;
     } catch (e) {
       clearTimeout(t);
       lastErr = e;
-      if (attempt < retries) { await sleep(800 * (attempt + 1)); continue; }
+      if (attempt < retries && Date.now() < deadline) { await pause(800 * (attempt + 1)); continue; }
       throw lastErr;
     }
   }
-  throw lastErr;
+  throw lastErr || new Error(`request deadline exceeded after ${budgetMs}ms: ${url}`);
 }
 
 function authHeaders(extra = {}) {
@@ -69,7 +78,7 @@ function claudeOpen(model) { return Date.now() < claudeBreakerFor(model).until; 
 function claudeNoteFail(model) { const b = claudeBreakerFor(model); if (++b.fails >= 4) b.until = Date.now() + 90000; }
 function claudeNoteOk(model) { const b = claudeBreakerFor(model); b.fails = 0; b.until = 0; }
 
-async function claude({ system, messages, maxTokens = 8000, temperature, model, thinkingFlag, timeoutMs, tools, tool_choice }) {
+async function claude({ system, messages, maxTokens = 8000, temperature, model, thinkingFlag, timeoutMs, retries = 4, tools, tool_choice }) {
   const mdl = model || cfg.kie.claudeModel;
   // When THIS model's breaker is open, fail fast — callers already have a
   // multi-tier fallback (chat models / GPT 5.5). Throwing short-circuits cleanly.
@@ -84,7 +93,7 @@ async function claude({ system, messages, maxTokens = 8000, temperature, model, 
   try {
     const json = await fetchJson(cfg.kie.claudeUrl, {
       method: 'POST', headers: authHeaders(), body: JSON.stringify(body)
-    }, { retries: 4, timeoutMs: timeoutMs || 180000 });
+    }, { retries, timeoutMs: timeoutMs || 180000 });
     const parts = Array.isArray(json.content) ? json.content : [];
     const txt = parts.filter(p => p && (p.type === 'text' || typeof p.text === 'string'))
                      .map(p => p.text || '').join('');
@@ -102,10 +111,10 @@ async function claude({ system, messages, maxTokens = 8000, temperature, model, 
 // hacks. Returns { obj, via }. Never throws for a "no tool" reply — it falls back
 // to text-JSON extraction; the CALLER should try/catch the network error and
 // keep its own non-tool fallback (in case the provider rejects tool_choice).
-async function claudeToolJson({ system, messages, toolName = 'emit', description = 'Return the structured result as tool input.', schema, model, maxTokens = 8000, temperature = 0.2, thinkingFlag, timeoutMs }) {
+async function claudeToolJson({ system, messages, toolName = 'emit', description = 'Return the structured result as tool input.', schema, model, maxTokens = 8000, temperature = 0.2, thinkingFlag, timeoutMs, retries }) {
   const tools = [{ name: toolName, description, input_schema: schema }];
   const tool_choice = { type: 'tool', name: toolName };
-  const r = await claude({ system, messages, model, maxTokens, temperature, thinkingFlag, timeoutMs, tools, tool_choice });
+  const r = await claude({ system, messages, model, maxTokens, temperature, thinkingFlag, timeoutMs, retries, tools, tool_choice });
   if (r.toolInput && typeof r.toolInput === 'object') return { obj: r.toolInput, via: 'tool', raw: r.raw, stopReason: r.stopReason };
   const obj = extractJson(r.text);
   return { obj: (obj && typeof obj === 'object') ? obj : null, via: obj ? 'text' : 'none', raw: r.raw, stopReason: r.stopReason };
@@ -119,18 +128,18 @@ async function claudeJson(args) {
 }
 
 // ---- GPT 5.5 (orchestrator / QA) ---------------------------------------------
-async function gpt({ instructions, input, effort = 'medium', retries = 3, tools, toolChoice }) {
+async function gpt({ instructions, input, effort = 'medium', retries = 3, timeoutMs, tools, toolChoice, model }) {
   // input may be a plain string or an array of {role, content:[{type:'input_text',text}]}
   const shaped = typeof input === 'string'
     ? [{ role: 'user', content: [{ type: 'input_text', text: input }] }]
     : input;
-  const body = { model: cfg.kie.gptModel, stream: false, input: shaped, reasoning: { effort } };
+  const body = { model: model || cfg.kie.gptModel, stream: false, input: shaped, reasoning: { effort } };
   if (instructions) body.instructions = instructions;
   if (Array.isArray(tools) && tools.length) body.tools = tools;
   if (toolChoice) body.tool_choice = toolChoice;
   const json = await fetchJson(cfg.kie.gptUrl, {
     method: 'POST', headers: authHeaders(), body: JSON.stringify(body)
-  }, { retries, timeoutMs: 240000 });
+  }, { retries, timeoutMs: timeoutMs || 240000 });
   return { text: extractResponsesText(json), raw: json };
 }
 
@@ -172,13 +181,20 @@ async function gptToolJson({
   schema,
   effort = 'high',
   retries = 1,
+  timeoutMs,
+  model,
+  strict = false,
 }) {
+  // NOTE (2026-08-05): kie.ai /codex/v1/responses returns {"code":500} instantly
+  // when a function tool carries strict:true — verified live with the perevod
+  // key. Strict is therefore OFF by default; deterministic validation in the
+  // caller (normalizeRewrites/applyValidatedRewrites) is the real gate anyway.
   const tools = [{
     type: 'function',
     name: toolName,
     description,
     parameters: schema,
-    strict: true,
+    ...(strict ? { strict: true } : {}),
   }];
   const toolChoice = { type: 'function', name: toolName };
   const { text, raw } = await gpt({
@@ -186,6 +202,8 @@ async function gptToolJson({
     input,
     effort,
     retries,
+    timeoutMs,
+    model,
     tools,
     toolChoice,
   });

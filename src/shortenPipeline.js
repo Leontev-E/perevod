@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const pLimit = require('p-limit');
 const cfg = require('./config');
 const jobsStore = require('./jobs');
 const { extractZip, zipDir } = require('./util/ziputil');
@@ -22,7 +23,14 @@ const {
 
 const TEXT_EXTS = new Set(['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json']);
 const PLAN_CHARS = Math.max(50000, parseInt(process.env.SHORTEN_PLAN_CHARS || '150000', 10));
-const WRITE_BATCH_CHARS = Math.max(5000, parseInt(process.env.SHORTEN_BATCH_CHARS || '16000', 10));
+// Writer batch sizing. Measured 2026-08-05: a batch of 59 units / 18k prompt
+// chars never returned inside the 240s cap (the model must echo one object per
+// unit, so OUTPUT size — not input — is the binding constraint). Blocks of
+// 46-59 units failed while blocks of 13 passed. Cap BOTH dimensions: chars for
+// input, units for output. Smaller batches also parallelise better across the
+// SHORTEN_CONCURRENCY workers, so wall-clock drops rather than rising.
+const WRITE_BATCH_CHARS = Math.max(2500, parseInt(process.env.SHORTEN_BATCH_CHARS || '7000', 10));
+const WRITE_BATCH_UNITS = Math.max(4, parseInt(process.env.SHORTEN_BATCH_UNITS || '20', 10));
 const AUDIT_CHARS = Math.max(50000, parseInt(process.env.SHORTEN_AUDIT_CHARS || '140000', 10));
 
 function boundedInteger(value, fallback, minimum, maximum) {
@@ -31,8 +39,17 @@ function boundedInteger(value, fallback, minimum, maximum) {
   return Math.max(minimum, Math.min(maximum, safe));
 }
 
-const MAX_TIGHTEN_ROUNDS = boundedInteger(process.env.SHORTEN_TIGHTEN_ROUNDS, 4, 1, 6);
-const MAX_TIGHTEN_CALLS = boundedInteger(process.env.SHORTEN_TIGHTEN_CALLS, 6, 3, 6);
+// Tightening converges ~7-10% per round on aggressive targets (measured
+// 2026-08-05: 1708 -> 1558 -> 1447 -> 1354 on a 950 target), so 4 rounds was
+// not enough to land a 3999 -> 950 cut and the job stopped at `max-rounds`.
+// Rounds are cheap now that batches are small and run 8-wide.
+const MAX_TIGHTEN_ROUNDS = boundedInteger(process.env.SHORTEN_TIGHTEN_ROUNDS, 10, 1, 14);
+// Call budget scales with batch size: with WRITE_BATCH_UNITS=20 a 227-fragment
+// site is ~12 batches per round, so the old limit of 10 could not even finish
+// round 1. Each call is now small and 8 run in parallel, so a higher ceiling
+// costs little wall-clock. kie allows 20 new requests/10s and 100+ concurrent.
+const MAX_TIGHTEN_CALLS = boundedInteger(process.env.SHORTEN_TIGHTEN_CALLS, 90, 3, 200);
+const SHORTEN_CONCURRENCY = boundedInteger(process.env.SHORTEN_CONCURRENCY, 8, 1, 12);
 
 function tighteningCallLimit() {
   return MAX_TIGHTEN_CALLS;
@@ -178,13 +195,13 @@ function fallbackPlan(units) {
   };
 }
 
-function splitByChars(units, maxChars) {
+function splitByChars(units, maxChars, maxUnits = Infinity) {
   const chunks = [];
   let current = [];
   let chars = 0;
   for (const unit of units) {
     const size = String(unit.text || '').length + 140;
-    if (current.length && chars + size > maxChars) {
+    if (current.length && (chars + size > maxChars || current.length >= maxUnits)) {
       chunks.push(current);
       current = [];
       chars = 0;
@@ -233,25 +250,64 @@ function mergePlannerParts(parts, allUnits) {
 async function buildWholeSitePlan(units, params, requestedTarget, id) {
   const chars = units.reduce((sum, unit) => sum + String(unit.text || '').length + 140, 0);
   if (chars <= PLAN_CHARS) {
-    return shortenAgent.planSite(units, {
+    const whole = await shortenAgent.planSite(units, {
       requestedTarget,
       mustPreserve: params.mustPreserve,
     });
+    // One whole-site call gives the most coherent brief, so it stays the first
+    // attempt. But when it comes back empty (kie times out or 500s on the big
+    // prompt) the old code just shrugged and ran the writer with a fallback
+    // plan — that is exactly the "неполный бриф" case. Retry in halves and
+    // merge, same as the sharded path below (2026-08-05).
+    if (whole.plan || units.length <= 1) {
+      log(id, whole.complete ? 'progress' : 'warn', `Планировщик: общий бриф (${whole.via || 'нет ответа'}).`);
+      return whole;
+    }
+    log(id, 'warn', `Планировщик не ответил (${whole.via || 'нет ответа'}) — повторяем по половинам…`);
+    const mid = Math.ceil(units.length / 2);
+    const halves = [units.slice(0, mid), units.slice(mid)];
+    const totalW = units.reduce((sum, unit) => sum + unit.words, 0) || 1;
+    const retried = await Promise.all(halves.map(half => shortenAgent.planSite(half, {
+      requestedTarget: Math.max(1, Math.round(requestedTarget * (half.reduce((s, u) => s + u.words, 0) || 1) / totalW)),
+      mustPreserve: params.mustPreserve,
+    })));
+    const merged = mergePlannerParts(retried, units);
+    log(id, merged.complete ? 'progress' : 'warn',
+      `Планировщик: повтор по половинам (${retried.map(r => r.via || 'нет ответа').join('+')}).`);
+    return merged;
   }
 
   const chunks = splitByChars(units, PLAN_CHARS);
   log(id, 'progress', `Большой лендинг: планируем в ${chunks.length} смысловых частях, затем объединяем общий бриф.`);
-  const parts = [];
   const totalWords = units.reduce((sum, unit) => sum + unit.words, 0) || 1;
-  for (let i = 0; i < chunks.length; i++) {
-    const words = chunks[i].reduce((sum, unit) => sum + unit.words, 0);
-    const result = await shortenAgent.planSite(chunks[i], {
-      requestedTarget: Math.max(1, Math.round(requestedTarget * words / totalWords)),
+  const limit = pLimit(SHORTEN_CONCURRENCY);
+  const parts = await Promise.all(chunks.map((chunk, i) => limit(async () => {
+    const words = chunk.reduce((sum, unit) => sum + unit.words, 0);
+    const target = Math.max(1, Math.round(requestedTarget * words / totalWords));
+    let result = await shortenAgent.planSite(chunk, {
+      requestedTarget: target,
       mustPreserve: params.mustPreserve,
     });
-    parts.push(result);
+    // A planner shard that returns nothing is retried in halves — a partial
+    // plan (some shards) is still far more useful than none at all.
+    if (!result.plan && chunk.length > 1) {
+      const mid = Math.ceil(chunk.length / 2);
+      const left = await shortenAgent.planSite(chunk.slice(0, mid), {
+        requestedTarget: target, mustPreserve: params.mustPreserve,
+      });
+      const right = await shortenAgent.planSite(chunk.slice(mid), {
+        requestedTarget: target, mustPreserve: params.mustPreserve,
+      });
+      if (left.plan || right.plan) {
+        result = {
+          ...mergePlannerParts([left, right], chunk),
+          via: [left.via, right.via].filter(Boolean).join('+') || 'none',
+        };
+      }
+    }
     log(id, result.complete ? 'progress' : 'warn', `Планировщик: часть ${i + 1}/${chunks.length} (${result.via || 'нет ответа'}).`);
-  }
+    return result;
+  })));
   return mergePlannerParts(parts, units);
 }
 
@@ -271,11 +327,23 @@ function sectionDescriptors(units, plan) {
     const structuredFloor = sectionUnits
       .filter(unit => unit.shortening && unit.shortening.allowOmit === false)
       .reduce((sum, unit) => sum + Math.ceil(unit.words * 0.3), 0);
+    // Never budget a section below a small share of its source: with a very
+    // aggressive whole-site target (e.g. 950 of 3997 words), a purely
+    // proportional allocation gave the short header section a ~0-word budget
+    // and the model "honestly" omitted the whole header (2026-08-05).
+    // 15% floor keeps every section's opening framing present; high-priority
+    // sections (per planner) get 20%.
+    const priorityFloorRate = planned.priority === 'high' ? 0.2 : 0.15;
+    const priorityFloor = Math.round(sourceWords * priorityFloorRate);
     sections.push({
       sectionId,
       units: sectionUnits,
       sourceWords,
-      minimumWords: Math.max(structuredFloor, Math.min(sourceWords, Math.round(Number(planned.minimumWords) || 0))),
+      minimumWords: Math.max(
+        structuredFloor,
+        priorityFloor,
+        Math.min(sourceWords, Math.round(Number(planned.minimumWords) || 0)),
+      ),
       priority: ['high', 'medium', 'low'].includes(planned.priority) ? planned.priority : 'medium',
       role: String(planned.role || 'main copy'),
     });
@@ -306,7 +374,7 @@ function buildWriterBatches(units, sections, budgets) {
   const sectionById = new Map(sections.map(section => [section.sectionId, section]));
   const batches = [];
   for (const [sectionId, sectionUnits] of unitsBySection) {
-    const chunks = splitByChars(sectionUnits, WRITE_BATCH_CHARS);
+    const chunks = splitByChars(sectionUnits, WRITE_BATCH_CHARS, WRITE_BATCH_UNITS);
     const chunkBudgets = distributeBudget(chunks, Math.max(0, Number(budgets[sectionId]) || 0));
     for (let i = 0; i < chunks.length; i++) {
       batches.push({
@@ -333,14 +401,11 @@ async function runWriter(units, sections, budgets, plan, params, id, label, writ
   const attemptedUnits = batches.flatMap(batch => batch.units);
   const agentOptions = { ...extra };
   delete agentOptions.maxCalls;
-  const items = [];
-  let complete = true;
-  const vias = [];
-  for (let i = 0; i < batches.length; i++) {
-    const batch = batches[i];
+  const limit = pLimit(SHORTEN_CONCURRENCY);
+  const results = await Promise.all(batches.map((batch, i) => limit(async () => {
     let result;
     try {
-      result = await shortenAgent.rewriteBatch(batch.units, plan, {
+      result = await shortenAgent.rewriteBatchWithRetry(batch.units, plan, {
         sectionId: batch.sectionId,
         targetWords: batch.targetWords,
         mustPreserve: params.mustPreserve,
@@ -349,12 +414,15 @@ async function runWriter(units, sections, budgets, plan, params, id, label, writ
     } catch (error) {
       result = { rewrites: [], complete: false, via: 'none', errors: [String(error.message || error)] };
     }
-    items.push(...(result.rewrites || []));
-    complete = complete && result.complete === true;
-    vias.push(result.via || 'none');
+    const tail = result && result.errors && result.errors.length
+      ? `; ${result.errors[0].slice(0, 140)}` : '';
     log(id, result.complete ? 'progress' : 'warn',
-      `${label}: блок ${i + 1}/${batches.length}, цель ≈${batch.targetWords} слов (${result.via || 'нет ответа'}).`);
-  }
+      `${label}: блок ${i + 1}/${batches.length}, цель ≈${batch.targetWords} слов (${result.via || 'нет ответа'}${tail}).`);
+    return result;
+  })));
+  const items = results.flatMap(result => result.rewrites || []);
+  const complete = results.every(result => result.complete === true);
+  const vias = results.map(result => result.via || 'none');
   const applied = applyValidatedRewrites(attemptedUnits, items);
   return {
     ...applied,
@@ -424,7 +492,7 @@ async function convergeToTarget(options) {
   const budgets = o.budgets || {};
   const target = o.target || {};
   const upper = Math.max(0, Number(target.upper) || 0);
-  const maxRounds = Math.max(1, Math.min(6, Math.round(Number(o.maxRounds) || MAX_TIGHTEN_ROUNDS)));
+  const maxRounds = Math.max(1, Math.min(14, Math.round(Number(o.maxRounds) || MAX_TIGHTEN_ROUNDS)));
   const maxCalls = Number.isFinite(Number(o.maxCalls))
     ? Math.max(1, Math.round(Number(o.maxCalls)))
     : Number.POSITIVE_INFINITY;
@@ -767,18 +835,18 @@ function mergeAudits(results) {
 
 async function runIndependentAudit(sourceUnits, candidateUnits, plan, params, id) {
   const chunks = auditChunks(sourceUnits, candidateUnits);
-  const results = [];
-  for (let i = 0; i < chunks.length; i++) {
+  const limit = pLimit(SHORTEN_CONCURRENCY);
+  const results = await Promise.all(chunks.map((chunk, i) => limit(async () => {
     const result = await shortenAgent.auditSite(
-      chunks[i].source,
-      chunks[i].candidate,
+      chunk.source,
+      chunk.candidate,
       plan,
       { mustPreserve: params.mustPreserve },
     );
-    results.push(result);
     log(id, result.complete ? 'progress' : 'warn',
       `Независимый аудитор: часть ${i + 1}/${chunks.length} (${result.via || 'нет ответа'}, ${result.audit.verdict}).`);
-  }
+    return result;
+  })));
   return mergeAudits(results);
 }
 
@@ -799,9 +867,11 @@ async function runJob(job) {
     stages: { planner: false, writer: false, auditor: false },
     validationFailures: [],
   };
+  let stopHeartbeat = () => {};
 
   try {
     jobsStore.setStatus(id, 'running');
+    stopHeartbeat = jobsStore.startHeartbeat(id);
     fs.mkdirSync(backupDir, { recursive: true });
     log(id, 'step', 'Распаковываем архив и фиксируем защищённые файлы…');
     const siteRoot = extractZip(path.join(dir, 'upload.zip'), outDir);
@@ -1003,15 +1073,56 @@ async function runJob(job) {
       if (audited.complete && audit.verdict === 'review' && audit.repairUnitIds.length) {
         const repairIds = new Set(audit.repairUnitIds);
         const affectedSections = new Set(units.filter(unit => repairIds.has(unit.gid)).map(unit => unit.sectionId));
-        const repairUnits = units.filter(unit => affectedSections.has(unit.sectionId));
+        // Repair must edit the SHORTENED text, not the original. Passing raw
+        // `units` here made the writer rewrite each block from source, which
+        // undid the whole convergence: measured 2026-08-05, 1354 -> 2634 words
+        // after repair on a 950-word target. Same substitution the tightening
+        // rounds already do.
+        const repairUnits = units
+          .filter(unit => affectedSections.has(unit.sectionId))
+          .map(unit => {
+            const text = Object.prototype.hasOwnProperty.call(translations, unit.gid)
+              ? translations[unit.gid]
+              : unit.text;
+            return { ...unit, text, words: countWords(text) };
+          })
+          .filter(unit => String(unit.text || '').trim());
         const repairSections = sections.filter(section => affectedSections.has(section.sectionId));
         if (repairUnits.length) {
           const beforeRepairWords = countCandidateWords(units, translations);
           log(id, 'step', `Аудитор нашёл ${audit.issues.length} смысловых замечаний. Opus исправляет только затронутые блоки…`);
+          // Budget the repair against what these sections are ALLOWED to hold
+          // now, not their original share: `budgetResult.budgets` was computed
+          // for the full site before any tightening, so reusing it handed the
+          // writer a budget far above the current text and invited growth.
+          // Mirrors the tightening rounds: subtract the untouched sections from
+          // the whole-site target, and never budget above what we already have.
+          const repairCurrentWords = repairUnits.reduce((sum, unit) => sum + unit.words, 0);
+          const untouchedWords = Math.max(0, beforeRepairWords - repairCurrentWords);
+          const repairAllowance = Math.max(
+            1,
+            Math.min(
+              repairCurrentWords,
+              Math.max(1, (Number(target.effectiveTarget) || target.upper || repairCurrentWords) - untouchedWords),
+            ),
+          );
+          const repairBudgets = allocateSectionBudgets(
+            repairSections.map(section => {
+              const currentWords = repairUnits
+                .filter(unit => unit.sectionId === section.sectionId)
+                .reduce((sum, unit) => sum + unit.words, 0);
+              return {
+                ...section,
+                sourceWords: currentWords,
+                minimumWords: Math.min(currentWords, Math.max(0, Number(section.minimumWords) || 0)),
+              };
+            }),
+            repairAllowance,
+          ).budgets;
           const repaired = await runWriter(
             repairUnits,
             repairSections,
-            budgetResult.budgets,
+            repairBudgets,
             plan,
             job.params,
             id,
@@ -1036,6 +1147,39 @@ async function runJob(job) {
               if (Object.prototype.hasOwnProperty.call(repaired.translations, unit.gid)) {
                 translations[unit.gid] = repaired.translations[unit.gid];
               }
+            }
+          }
+          // The auditor asks for meaning back, and the writer obliges by adding
+          // words — measured 2026-08-05: a converged 976 became 1091 after
+          // repair. Keep only the repairs that do NOT grow their unit: a repair
+          // that both fixes meaning and stays within the unit's current length
+          // is free, while a longer one re-breaks the target the user asked
+          // for. Rejected units keep their converged text; the audit issue is
+          // still reported, so the job is flagged for review rather than
+          // silently shipped over budget.
+          if (countCandidateWords(units, translations) > target.upper) {
+            const revert = [];
+            for (const unit of repairUnits) {
+              const gid = unit.gid;
+              if (!Object.prototype.hasOwnProperty.call(repaired.translations, gid)) continue;
+              const before = unit.text;
+              const after = translations[gid];
+              if (after === before) continue;
+              if (countWords(after) > countWords(before)) revert.push({ gid, before });
+            }
+            if (revert.length) {
+              const trial = { ...translations };
+              for (const item of revert) trial[item.gid] = item.before;
+              const trialFiles = uniqueStrings(
+                repairUnits.filter(unit => revert.some(item => item.gid === unit.gid)).map(unit => unit.relpath),
+              );
+              const acceptedRevert = applyCandidates(scan.perFile, trial, backupDir, id, report, 'audit-repair-trim', trialFiles);
+              for (const item of revert) {
+                const unit = repairUnits.find(candidate => candidate.gid === item.gid);
+                if (unit && acceptedRevert.has(unit.relpath)) translations[item.gid] = item.before;
+              }
+              log(id, 'progress',
+                `Смысловой ремонт: ${revert.length} правок увеличивали объём — возвращена сокращённая версия (${countCandidateWords(units, translations)} слов).`);
             }
           }
           for (const relpath of affectedFiles) {
@@ -1152,6 +1296,8 @@ async function runJob(job) {
     jobsStore.setStatus(id, 'error', { statusMsg: String(error && error.message || error) });
     log(id, 'error', 'Ошибка: ' + String(error && error.message || error));
     jobsStore.persist(job);
+  } finally {
+    stopHeartbeat();
   }
 }
 

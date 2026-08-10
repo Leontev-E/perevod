@@ -7,7 +7,7 @@ const config = {
   // Single shared password gate (see PASSWORD env). Sessions are signed cookies.
   password: process.env.APP_PASSWORD || 'changeme',
   sessionSecret: process.env.SESSION_SECRET || 'perevod-dev-secret-change-me',
-  publicBaseUrl: process.env.PUBLIC_BASE_URL || 'https://perevod.boostclicks.ru',
+  publicBaseUrl: process.env.PUBLIC_BASE_URL || 'https://perevod.boostclicks.tech',
 
   // Where jobs live on disk (uploads, extracted trees, outputs, previews).
   dataDir: process.env.DATA_DIR || path.join(__dirname, '..', 'data'),
@@ -18,6 +18,9 @@ const config = {
     // chat (orchestrator) — OpenAI "responses" flavored
     gptUrl: 'https://api.kie.ai/codex/v1/responses',
     gptModel: process.env.KIE_GPT_MODEL || 'gpt-5-5',
+    // Stronger GPT tier for the shorten planner/writer (the "best models"
+    // request). gpt-5-5 verified live 2026-08-05; 5.4 is the same family tier.
+    gptStrongModel: process.env.KIE_GPT_STRONG_MODEL || 'gpt-5-5',
     // text agent — Anthropic messages flavored
     claudeUrl: 'https://api.kie.ai/claude/v1/messages',
     claudeModel: process.env.KIE_CLAUDE_MODEL || 'claude-sonnet-5',
@@ -43,7 +46,7 @@ const config = {
       .split(',').map(s => s.trim()).filter(Boolean),
     // file upload (note: this host lives behind Cloudflare and blocks non-browser UAs)
     uploadUrl: 'https://kieai.redpandaai.co/api/file-base64-upload',
-    userAgent: 'Mozilla/5.0 (perevod.boostclicks.ru)'
+    userAgent: 'Mozilla/5.0 (perevod.boostclicks.tech)'
   },
 
   // Files whose *basename* is never touched (backend endpoints).
