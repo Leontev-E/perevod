@@ -404,7 +404,16 @@ async function buildSiteArtifact(allUnitTexts, localeRules, params) {
   let parts;
   try { parts = await Promise.all(shards.map(s => artifactCall(s, localeRules, params).catch(() => null))); }
   catch { parts = []; }
-  const okParts = (parts || []).filter(Boolean);
+  parts = parts || [];
+  // A shard that came back empty is usually a transient provider hiccup, and a
+  // single missing shard costs the job its GEO sign-off (and the old country
+  // vocabulary that shard held). One sequential retry is far cheaper than the
+  // manual re-check that a "review" verdict asks the buyer for.
+  for (let i = 0; i < shards.length; i++) {
+    if (parts[i]) continue;
+    parts[i] = await artifactCall(shards[i], localeRules, params).catch(() => null);
+  }
+  const okParts = parts.filter(Boolean);
   if (!okParts.length) return null;
   const merged = mergeArtifacts(okParts);
   merged.artifactIncomplete = okParts.length !== shards.length;

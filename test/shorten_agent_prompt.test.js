@@ -112,8 +112,12 @@ test('tool schemas constrain every supplied section and rewrite ID', () => {
 
   const rewriteSchema = prompts.buildRewriteSchema(units);
   const rewrites = rewriteSchema.properties.rewrites;
-  assert.equal(rewrites.minItems, 2);
-  assert.equal(rewrites.maxItems, 2);
+  // Item counts are deliberately NOT pinned on the rewrite schema: a partial
+  // answer is applied and the missing units are re-targeted by the tightening
+  // rounds, which beats failing the whole batch. Coverage is enforced by
+  // normalizeRewrites/applyValidatedRewrites, not by the schema.
+  assert.equal(rewrites.minItems, undefined);
+  assert.equal(rewrites.maxItems, undefined);
   assert.equal(rewrites.uniqueItems, undefined, 'strict Responses schemas do not support uniqueItems');
   assert.deepEqual(rewrites.items.properties.id.enum, ['index.html::t1', 'index.html::t2']);
   assert.doesNotMatch(JSON.stringify(planSchema), /"uniqueItems"/);
@@ -301,7 +305,11 @@ test('planner falls back to a schema-forced GPT tool instead of free-form JSON',
     });
     assert.equal(calls.length, 2);
     assert.equal(calls[1].toolName, 'emit_shortened_units');
-    assert.equal(calls[1].schema.properties.rewrites.minItems, 2);
+    // The writer schema pins WHICH ids may be returned, not how many.
+    assert.deepEqual(
+      calls[1].schema.properties.rewrites.items.properties.id.enum,
+      ['index.html::t1', 'index.html::t2'],
+    );
     assert.equal(rewritten.via, 'gpt-tool');
     assert.equal(rewritten.complete, true);
   } finally {

@@ -72,36 +72,44 @@ test('whole-site artifact explicitly extracts source GEO replacements', () => {
   assert.match(source, /cit(?:y|ies)/i);
 });
 
-test('whole-site artifact marks a partial shard result as incomplete', async () => {
+test('whole-site artifact marks a persistently failing shard as incomplete', async () => {
   const kie = require('../src/kie');
   const oldClaude = kie.claudeToolJson;
+  const oldGpt = kie.gptToolJson;
   const controller = require('../src/agents/controller');
-  let calls = 0;
-  try {
-    kie.claudeToolJson = async () => {
-      calls++;
-      if (calls === 2) throw new Error('one shard failed');
-      return {
-        stopReason: 'tool_use',
-        obj: {
-          persons: [],
-          sourceOfferNames: ['OldOffer'],
-          terminology: [],
-          geoReplacements: [{ source: 'Nigeria', target: 'Spain' }],
-          tone: '',
-          pricingWording: '',
-        },
-      };
+  const seen = [];
+  // The shard is identified by its content, not by call order: a failing shard
+  // is retried once, so a counter-based mock would let the retry "fix" it.
+  const answer = (payload) => {
+    seen.push(payload);
+    if (payload.includes('BBB')) throw new Error('one shard failed');
+    return {
+      stopReason: 'tool_use',
+      obj: {
+        persons: [],
+        sourceOfferNames: ['OldOffer'],
+        terminology: [],
+        geoReplacements: [{ source: 'Nigeria', target: 'Spain' }],
+        tone: '',
+        pricingWording: '',
+      },
     };
+  };
+  try {
+    kie.gptToolJson = async ({ input }) => answer(String(input));
+    kie.claudeToolJson = async ({ messages }) => answer(String(messages[0].content));
     const artifact = await controller.buildSiteArtifact(
       ['A'.repeat(100000), 'B'.repeat(100000)],
       {},
       params({ country: 'Spain', language: 'Spanish' }),
     );
-    assert.equal(calls, 2);
+    // shard 1 ok, shard 2 fails on both legs, then once more on the retry.
+    assert.ok(seen.length >= 4, `expected both legs plus a retry, got ${seen.length} calls`);
     assert.equal(artifact.artifactIncomplete, true);
+    assert.deepEqual(artifact.geoReplacements, [{ source: 'Nigeria', target: 'Spain' }]);
   } finally {
     kie.claudeToolJson = oldClaude;
+    kie.gptToolJson = oldGpt;
   }
 });
 

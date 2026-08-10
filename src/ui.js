@@ -196,6 +196,7 @@ function uploadPage(opts) {
     <span class="hint">Реальные фото нового продукта — ими заменим товар на лендинге (баннеры с текстом переводим отдельно). Без них продуктовые фото останутся как есть.</span>
   </div>
   <div class="field"><label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="translateImages" checked style="width:auto;height:18px"> Переводить и адаптировать картинки</label></div>
+  <div class="field"><label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="qualityMode" style="width:auto;height:18px"> Улучшенное качество перевода (дольше)</label></div>
   <div class="field">
     <label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="formKitToggle" id="formkit-toggle" style="width:auto;height:18px"> Заменить форму заказа на игру-воронку</label>
     <div id="formkit-select-wrap" style="margin-top:10px;display:none;">

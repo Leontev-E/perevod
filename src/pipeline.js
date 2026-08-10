@@ -142,13 +142,16 @@ async function runJob(job) {
     if (brief.notes) log(id, 'progress', `Заметки к переводу: ${brief.notes}`);
     job.brief = brief;
 
-    // ---- 4. translate all text (Claude Sonnet 5 -> GPT 5.5 fallback) ----
-    // Quality mode: run the MAIN batch translation on Opus 4.8 (premium offers).
-    // Off by default (Sonnet 5 workhorse). Threaded via params so textAgent picks
-    // it up per call; the strong single-fragment tier is Opus 4.8 regardless.
+    // ---- 4. translate all text ----
+    // Quality mode: run the MAIN batch translation on the strongest tier. Both
+    // families are wired: the Claude quality model when that endpoint is alive,
+    // and a stronger GPT model with higher reasoning effort otherwise — without
+    // the GPT half, quality mode did nothing at all while Claude was down.
     if (job.params.qualityMode || cfg.qualityModeDefault) {
       job.params.qualityModel = cfg.kie.claudeQualityModel;
-      log(id, 'progress', 'Режим качества: основной перевод на Opus 4.8');
+      job.params.qualityGptModel = cfg.kie.gptQualityModel;
+      job.params.qualityEffort = cfg.kie.gptQualityEffort;
+      log(id, 'progress', 'Режим качества: усиленный перевод');
     }
     log(id, 'step', 'Переводим и локализуем тексты под ГЕО…');
     const { translations, missing } = await textAgent.translateUnits(allUnits, job.params, brief, (ev) => log(id, ev.type, ev.msg));

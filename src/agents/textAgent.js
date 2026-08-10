@@ -159,6 +159,10 @@ async function callGpt(batch, params, brief) {
   const payload = batch.map(u => ({ id: u.gid, text: u.text }));
   const free = b.pricingMode === 'free';
   const hints = relevantHintsLine(batch, brief);
+  // Quality mode picks the stronger model + reasoning effort on THIS leg too;
+  // it used to only swap the (currently unreachable) Claude model.
+  const qualityModel = (params && params.qualityGptModel) || '';
+  const effort = qualityModel ? ((params && params.qualityEffort) || 'high') : 'low';
   const input =
 `Translate every "text" into natural ${langDirective(params)} as spoken in ${params.country}.\n` +
 `Product name: replace old name(s) ${JSON.stringify(b.sourceOfferNames || [])} with "${params.offerName}" everywhere; never keep or literally translate the old name.\n` +
@@ -169,7 +173,21 @@ geoDirective(params, brief) + `\nOutput 100% in ${langDirective(params)}.\n` +
 (hints ? hints + '\n' : '') +
 `Preserve KIEPHP<n>ENDK tokens, {vars}, %s, HTML tags/entities and URLs verbatim.\n` +
 `Return ONLY a JSON object { "<id>": "<translation>" } covering all ${payload.length} ids.\n\n` + JSON.stringify(payload);
-  const { obj } = await kie.gptJson({ instructions: GPT_TRANSLATOR, input, effort: 'low' });
+  // Structured tool output first: a forced tool call cannot be wrapped in prose
+  // or a code fence, so nothing is lost to parsing. Falls back to plain JSON.
+  try {
+    const r = await kie.gptToolJson({
+      instructions: GPT_TRANSLATOR, input,
+      toolName: 'translations', description: 'Emit the id-to-translation map.',
+      schema: TRANSLATIONS_SCHEMA,
+      model: qualityModel || undefined,
+      effort, retries: 1, timeoutMs: 240000,
+    });
+    const map = (r.obj && r.obj.translations && typeof r.obj.translations === 'object') ? r.obj.translations : r.obj;
+    const got = collect(map, batch);
+    if (Object.keys(got).length) return got;
+  } catch { /* fall back to the plain-JSON route */ }
+  const { obj } = await kie.gptJson({ instructions: GPT_TRANSLATOR, input, effort, model: qualityModel || undefined });
   return collect(obj, batch);
 }
 

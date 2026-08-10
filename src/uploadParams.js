@@ -18,6 +18,9 @@ function parseUploadParams(body) {
     oldPrice: value(b, 'oldPrice'),
     discount: value(b, 'discount'),
     translateImages: b.translateImages != null,
+    // Opt-in stronger translation tier. Without this the mode could only be
+    // switched on process-wide via QUALITY_MODE, so nobody could actually use it.
+    qualityMode: b.qualityMode != null,
     formKit: b.formKitToggle != null && b.formKit ? value(b, 'formKit') : '',
   };
 }

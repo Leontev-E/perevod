@@ -21,6 +21,15 @@ const config = {
     // Stronger GPT tier for the shorten planner/writer (the "best models"
     // request). gpt-5-5 verified live 2026-08-05; 5.4 is the same family tier.
     gptStrongModel: process.env.KIE_GPT_STRONG_MODEL || 'gpt-5-5',
+    // Quality tier for the MAIN translation. Claude is the historic quality
+    // model, but kie's Claude endpoint has been down since 2026-08-05 (every
+    // model, `claude-opus-5` included — re-verified 2026-08-10), which left
+    // quality mode with nothing to run on. gpt-5-6-sol verified live the same
+    // day: tool calls work, ~3s plain / ~8s tool, and it costs less than
+    // gpt-5-5 (0.09 vs 0.28 credits on the probe). Empty string disables.
+    gptQualityModel: process.env.KIE_GPT_QUALITY_MODEL || 'gpt-5-6-sol',
+    // Reasoning effort for the quality tier (low|medium|high|xhigh).
+    gptQualityEffort: process.env.KIE_GPT_QUALITY_EFFORT || 'high',
     // text agent — Anthropic messages flavored
     claudeUrl: 'https://api.kie.ai/claude/v1/messages',
     claudeModel: process.env.KIE_CLAUDE_MODEL || 'claude-sonnet-5',
