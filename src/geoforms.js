@@ -71,11 +71,20 @@ function adaptForms(content, type, params, localeRules) {
   for (const sel of selects) {
     const options = [];
     (function collect(n) { for (const c of (n.childNodes || [])) { if (c.tagName === 'option') options.push(c); else collect(c); } })(sel);
-    if (options.length < 3) continue;
+    if (!options.length) continue;
     const isoCount = options.filter(o => ISO2.has(String(getAttr(o, 'value') || '').toLowerCase())).length;
     const nameHint = /country|strana|страна|geo|region|kraj|land|pais|paese|state/i.test((getAttr(sel, 'name') || '') + ' ' + (getAttr(sel, 'id') || ''));
-    const looksCountry = nameHint || isoCount >= Math.max(3, Math.floor(options.length * 0.5));
-    if (!looksCountry) continue;
+    if (options.length < 3) {
+      // Single-country forms are common on affiliate landings: one locked
+      // <option value="PL">Polska</option>. Skipping them left the submitted
+      // country code pointing at the OLD geo while the visible label had already
+      // been translated. Both signals are required so a 1-2 option region/size
+      // picker is never mistaken for a country field.
+      if (!(nameHint && isoCount === options.length)) continue;
+    } else {
+      const looksCountry = nameHint || isoCount >= Math.max(3, Math.floor(options.length * 0.5));
+      if (!looksCountry) continue;
+    }
     let target = options.find(o => String(getAttr(o, 'value') || '').toLowerCase() === cc);
     if (!target && nativeName) target = options.find(o => textOf(o).toLowerCase() === nativeName);
     if (!target && nativeName) target = options.find(o => textOf(o).toLowerCase().includes(nativeName));
@@ -84,9 +93,26 @@ function adaptForms(content, type, params, localeRules) {
       // The list has no option for the target country — repurpose the currently
       // selected one (or the first) so the form shows & submits the target GEO.
       target = options.find(o => getAttr(o, 'selected') !== undefined) || options[0];
-      setAttr(target, 'value', cc);
+      // Keep the backend's expected casing: a form that shipped "PL" gets "RO",
+      // one that shipped "pl" gets "ro".
+      const previous = String(getAttr(target, 'value') || '');
+      const upper = previous && previous === previous.toUpperCase();
+      setAttr(target, 'value', upper ? cc.toUpperCase() : cc);
       setText(target, nativeNameRaw);
       repurposed = true;
+    }
+    // The label may already read as the target country because the translator
+    // rendered it that way, while its value still carries the OLD country code
+    // ("<option value=PL>România</option>") — the form would then post a lead
+    // with the wrong geo. When the value is an ISO2 code of another country,
+    // align it with the label.
+    if (!repurposed) {
+      const currentValue = String(getAttr(target, 'value') || '');
+      if (ISO2.has(currentValue.toLowerCase()) && currentValue.toLowerCase() !== cc && cc.length === 2) {
+        const upper = currentValue === currentValue.toUpperCase();
+        setAttr(target, 'value', upper ? cc.toUpperCase() : cc);
+        changes.push('option.value ' + currentValue + '→' + (upper ? cc.toUpperCase() : cc));
+      }
     }
     for (const o of options) delAttr(o, 'selected');
     setAttr(target, 'selected', 'selected');

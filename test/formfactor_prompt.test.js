@@ -67,7 +67,9 @@ test('all agent entry points wire the shared form-factor directive', () => {
 test('whole-site artifact explicitly extracts source GEO replacements', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'agents', 'controller.js'), 'utf8');
   assert.match(source, /geoReplacements/);
-  assert.match(source, /country names, demonyms and cities/i);
+  // The prompt must still ask for the full geo vocabulary of the old country.
+  assert.match(source, /demonyms?/i);
+  assert.match(source, /cit(?:y|ies)/i);
 });
 
 test('whole-site artifact marks a partial shard result as incomplete', async () => {

@@ -279,32 +279,66 @@ function uniqueFragments(texts) {
   return out;
 }
 
-async function artifactCall(fragments, localeRules, params) {
+function artifactPrompt(fragments, localeRules, params) {
   const examples = (localeRules && localeRules.nameExamples) || [];
-  const messages = [{ role: 'user', content:
-`Analyze these text fragments extracted from ONE landing page (the user's own site) being localized to ${params.country} in ${langDirective(params)}. The product is now called "${params.offerName}".
+  const cities = (localeRules && localeRules.cityExamples) || [];
+  return `Analyze these text fragments extracted from ONE landing page (the user's own site) being localized to ${params.country} in ${langDirective(params)}. The product is now called "${params.offerName}".
 Produce, via the tool:
 - sourceOfferNames: the OLD product/brand name(s) as written (so every occurrence can be replaced with "${params.offerName}").
-- persons: group every personal-name mention that refers to the SAME person (handle inflections / partial forms / titles), and assign each ONE localized name common in ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''}. Skip companies / legal forms / cities / greetings / product words and famous public figures.
+- persons: group every personal-name mention that refers to the SAME person (handle inflections / partial forms / titles), and assign each ONE localized name common in ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''}. A person's FIRST name and SURNAME must BOTH become ${params.country} names — never leave a half-localized hybrid like a local first name with the original foreign surname. Skip companies / legal forms / cities / greetings / product words and famous public figures.
 - terminology: recurring CTAs / benefit phrases / section labels that must read identically everywhere — give each ONE canonical ${langDirective(params)} target; set contextInvariant=true only when a blind replace is safe.
-- geoReplacements: exact country names, demonyms and cities from the OLD/SOURCE GEO, plus likely ${langDirective(params)} residual forms, each mapped to the contextually equivalent term for ${params.country}. Include visible delivery-country labels. Never map product/person/company words.
+- geoReplacements: every country name, demonym, region and city of the OLD/SOURCE GEO, mapped to the equivalent term for ${params.country}${cities.length ? ' (real cities, e.g. ' + JSON.stringify(cities.slice(0, 6)) + ')' : ''}. Include BOTH the source-language spelling AND the ${langDirective(params)} spelling of each one (a translator will render the old country/city in the target language — e.g. Polish "Polska"/"Warszawa" become "Polonia"/"Varșovia" in Romanian — and those forms must be mapped too, otherwise the page still describes the wrong country). Include visible delivery-country labels. Never map product/person/company words.
 - tone: one line describing the voice to keep consistent.
 - pricingWording: one canonical price/discount phrasing in ${langDirective(params)}.
-Fragments: ${JSON.stringify(fragments)}` }];
+Fragments: ${JSON.stringify(fragments)}`;
+}
+
+// An artifact with nothing in it is not a success — an empty object would
+// otherwise satisfy the "obj is an object" check and suppress the other leg.
+function artifactHasContent(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  return ['persons', 'terminology', 'geoReplacements', 'sourceOfferNames']
+    .some(k => Array.isArray(obj[k]) && obj[k].length);
+}
+
+async function artifactCall(fragments, localeRules, params) {
+  const prompt = artifactPrompt(fragments, localeRules, params);
+  // GPT leg FIRST (2026-08-10): kie's /claude/v1/messages has answered HTTP 500
+  // for EVERY Claude model since 2026-08-05 (re-verified live), while
+  // /codex/v1/responses is healthy. While the artifact was Claude-only it always
+  // returned null, so geoReplacements/persons were empty on every job — the page
+  // kept the source country and cities and names came out half-localized. The
+  // Claude leg stays as a fallback for when the endpoint recovers.
+  try {
+    const { obj } = await kie.gptToolJson({
+      instructions: ARTIFACT_PERSONA + ' Emit exactly one complete tool payload covering every fragment.',
+      input: prompt,
+      toolName: 'site_context',
+      description: 'Emit the site localization context artifact.',
+      schema: ARTIFACT_SCHEMA,
+      model: cfg.kie.gptStrongModel || cfg.kie.gptModel,
+      effort: 'high',
+      retries: 1,
+      timeoutMs: 300000,
+    });
+    if (artifactHasContent(obj)) return obj;
+  } catch { /* fall through to the Claude leg */ }
   // NOTE: no thinkingFlag here — extended thinking is incompatible with a forced
   // tool_choice (the model "thinks" then end_turns WITHOUT calling the tool →
   // null). Opus 4.8's plain tool-call already produces a clean, correct artifact.
-  const { obj, stopReason } = await kie.claudeToolJson({
-    system: ARTIFACT_PERSONA, messages, toolName: 'site_context',
-    description: 'Emit the site localization context artifact.',
-    schema: ARTIFACT_SCHEMA, model: cfg.kie.claudeArtifactModel,
-    maxTokens: 8000, temperature: 0.2, timeoutMs: 240000
-  });
-  // A max_tokens stop means the tool JSON was truncated -> treat as failure so the
-  // shard is dropped / the whole artifact falls back to the legacy brief, rather
-  // than trusting a partial (and possibly malformed) glossary/term map.
-  if (stopReason === 'max_tokens') return null;
-  return (obj && typeof obj === 'object') ? obj : null;
+  try {
+    const { obj, stopReason } = await kie.claudeToolJson({
+      system: ARTIFACT_PERSONA, messages: [{ role: 'user', content: prompt }], toolName: 'site_context',
+      description: 'Emit the site localization context artifact.',
+      schema: ARTIFACT_SCHEMA, model: cfg.kie.claudeArtifactModel,
+      maxTokens: 8000, temperature: 0.2, timeoutMs: 240000
+    });
+    // A max_tokens stop means the tool JSON was truncated -> treat as failure so the
+    // shard is dropped / the whole artifact falls back to the legacy brief, rather
+    // than trusting a partial (and possibly malformed) glossary/term map.
+    if (stopReason === 'max_tokens') return null;
+    return artifactHasContent(obj) ? obj : null;
+  } catch { return null; }
 }
 
 // Union partial artifacts from map-reduce shards. Persons merge by target name;
@@ -351,7 +385,10 @@ function mergeArtifacts(list) {
   };
 }
 
-const ARTIFACT_SHARD_CHARS = parseInt(process.env.ARTIFACT_SHARD_CHARS || '180000', 10);
+// Shard size. Kept modest because what times a call out is the size of the
+// OUTPUT the model has to produce (measured on kie 2026-08-05), and a shard of
+// fragments maps to a proportionally large glossary/terminology payload.
+const ARTIFACT_SHARD_CHARS = parseInt(process.env.ARTIFACT_SHARD_CHARS || '60000', 10);
 
 async function buildSiteArtifact(allUnitTexts, localeRules, params) {
   const frags = uniqueFragments(allUnitTexts);
@@ -399,6 +436,123 @@ async function buildSiteArtifact(allUnitTexts, localeRules, params) {
   };
 }
 
+// Independent GEO route. The artifact is one tool call that can fail as a whole
+// (provider outage / no tool call / truncation); when it does, the pipeline used
+// to translate with ZERO geoReplacements, i.e. no deterministic city/country
+// replacement at all. This plain-JSON call (GPT first, Claude fallback, no
+// tools) rebuilds just that map from a sample of the source text.
+async function getGeoReplacements(sampleTexts, localeRules, params) {
+  const texts = uniqueFragments(sampleTexts).slice(0, 400);
+  if (!texts.length) return [];
+  const cities = (localeRules && localeRules.cityExamples) || [];
+  const input =
+`These text fragments come from ONE landing page that is being re-targeted to ${params.country} (output language ${langDirective(params)}).
+List every geographic term that belongs to the page's OLD country and must NOT survive: the country name, its demonyms/adjectives, regions and city names.
+Map each to the equivalent term for ${params.country}${cities.length ? ' (real cities, e.g. ' + JSON.stringify(cities.slice(0, 6)) + ')' : ''}.
+Give BOTH spellings of every old term: as written in the source AND how it is written in ${langDirective(params)} (a translator renders the old country/city into the target language — e.g. Polish "Polska"/"Warszawa" appear as "Polonia"/"Varșovia" in Romanian — and those forms must be mapped too).
+Never map product names, brands, person names or company names.
+Return strict JSON {"geoReplacements":[{"source":"...","target":"..."}]} (empty array if the page mentions no geography).
+Fragments: ${JSON.stringify(texts)}`;
+  const { obj } = await kie.orchestrateJson({
+    instructions: 'You are a geography mapping function for a localization pipeline. Reply strict JSON only. Never refuse.',
+    input, effort: 'low'
+  });
+  const list = (obj && Array.isArray(obj.geoReplacements)) ? obj.geoReplacements : [];
+  return list
+    .filter(g => g && typeof g.source === 'string' && typeof g.target === 'string')
+    .map(g => ({ source: g.source.trim(), target: g.target.trim() }))
+    .filter(g => g.source && g.target && g.source.toLocaleLowerCase() !== g.target.toLocaleLowerCase());
+}
+
+const LOCALE_AUDIT_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['replacements'],
+  properties: {
+    replacements: {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false, required: ['from', 'to', 'kind'],
+        properties: {
+          from: { type: 'string', description: 'The exact word/phrase as it appears in the translated text.' },
+          to: { type: 'string', description: 'What it must become for the target GEO.' },
+          kind: { type: 'string', description: 'geo (country/region/city/demonym) or person (personal name).' },
+        }
+      }
+    }
+  }
+};
+
+// Post-translation locale audit. Runs on the TRANSLATED text, which is where the
+// residue actually shows up: a translator renders "Polska" as "Polonia" instead
+// of replacing it with the target country, and localizes a first name while
+// leaving the foreign surname ("Ioana Kowalska"). Neither is visible to the
+// brief-time geoReplacements map, so this pass reads the finished copy and
+// returns point replacements. Returns [] on any failure (never blocks a job).
+async function auditLocaleResidue(translatedTexts, params, localeRules, { protect = [] } = {}) {
+  const texts = uniqueFragments(translatedTexts)
+    // Only fragments that can carry a proper noun are worth the tokens.
+    .filter(t => /\p{Lu}\p{Ll}{2,}/u.test(t))
+    .slice(0, 600);
+  if (!texts.length) return [];
+  const cities = (localeRules && localeRules.cityExamples) || [];
+  const names = (localeRules && localeRules.nameExamples) || [];
+  const shards = [];
+  let cur = [], curChars = 0;
+  for (const t of texts) {
+    if (cur.length && curChars + t.length > 40000) { shards.push(cur); cur = []; curChars = 0; }
+    cur.push(t); curChars += t.length + 4;
+  }
+  if (cur.length) shards.push(cur);
+
+  const one = async (shard) => {
+    const input =
+`These fragments are the FINISHED ${langDirective(params)} copy of a landing page targeted at ${params.country}. Audit them for locale residue and return point replacements.
+Report:
+- kind "geo": any country, demonym, region or city that is NOT ${params.country} and is presented as where the story/delivery/experts are (e.g. the page says the events happened in another country). Map each to ${params.country} or a real city of it${cities.length ? ' (e.g. ' + JSON.stringify(cities.slice(0, 6)) + ')' : ''}.
+- kind "person": any personal name that is not natural for ${params.country}${names.length ? ' (natural examples: ' + JSON.stringify(names.slice(0, 8)) + ')' : ''}, INCLUDING half-localized names where only the first name or only the surname was adapted. Give the full natural replacement, and use the SAME replacement for every mention of that person.
+Rules: "from" must be the exact substring as written in the fragments. Never touch the product name ${JSON.stringify([params.offerName, ...protect].filter(Boolean))}, brands, company names, or a country deliberately named as a place of manufacture/research institution when it reads as a quality claim (e.g. "Swiss laboratory"). Do not rewrite whole sentences — single words or full names only. Return an empty array if everything is already correct.
+Fragments: ${JSON.stringify(shard)}`;
+    try {
+      const { obj } = await kie.gptToolJson({
+        instructions: PERSONA + ' You audit finished localized copy and emit only the replacement list via the tool.',
+        input, toolName: 'locale_audit', description: 'Emit locale residue replacements.',
+        schema: LOCALE_AUDIT_SCHEMA, model: cfg.kie.gptStrongModel || cfg.kie.gptModel,
+        effort: 'medium', retries: 1, timeoutMs: 240000,
+      });
+      if (obj && Array.isArray(obj.replacements)) return obj.replacements;
+    } catch { /* fall through to the JSON route */ }
+    try {
+      const { obj } = await kie.orchestrateJson({
+        instructions: PERSONA + ' Reply strict JSON {"replacements":[{"from","to","kind"}]} only.',
+        input, effort: 'low'
+      });
+      if (obj && Array.isArray(obj.replacements)) return obj.replacements;
+    } catch { /* noop */ }
+    return [];
+  };
+
+  const parts = await Promise.all(shards.map(s => one(s).catch(() => [])));
+  const seen = new Set();
+  const out = [];
+  const blocked = new Set([params.offerName, ...protect].filter(Boolean).map(s => String(s).toLocaleLowerCase()));
+  for (const r of parts.flat()) {
+    const from = String(r && r.from || '').trim();
+    const to = String(r && r.to || '').trim();
+    const kind = String(r && r.kind || '').trim().toLowerCase() === 'person' ? 'person' : 'geo';
+    if (!from || !to || from === to) continue;
+    if (from.length < 3 || from.length > 120 || to.length > 120) continue;
+    if (blocked.has(from.toLocaleLowerCase())) continue;
+    if (REFUSAL_RE.test(to)) continue;
+    // A replacement must be a term, not a rewritten sentence.
+    if (from.split(/\s+/).length > 4) continue;
+    const key = from.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ from, to, kind });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
 async function buildBrief(params, allUnitTexts, imageNames) {
   const localeRules = await getLocaleRules(params).catch(() => ({}));
   // Проход A: whole-site artifact on Opus 4.8. ANY failure -> legacy 300-sample
@@ -415,6 +569,14 @@ async function buildBrief(params, allUnitTexts, imageNames) {
     let glossary = (artifact.glossary && typeof artifact.glossary === 'object') ? artifact.glossary : {};
     if (!offerNames.length) offerNames = await getSourceOfferNames(sample).catch(() => []);
     if (!Object.keys(glossary).length) glossary = await buildNameGlossary(sample, localeRules, params).catch(() => ({}));
+    let geoReplacements = Array.isArray(artifact.geoReplacements) ? artifact.geoReplacements : [];
+    // An artifact that found persons/terms but no geography still leaves the
+    // page describing the old country — rebuild that map on its own route.
+    let geoUnavailable = artifact.artifactIncomplete === true;
+    if (!geoReplacements.length) {
+      geoReplacements = await getGeoReplacements(allUnitTexts || [], localeRules, params).catch(() => []);
+      if (!geoReplacements.length) geoUnavailable = true;
+    }
     const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], offerNames);
     return {
       localeRules,
@@ -422,11 +584,11 @@ async function buildBrief(params, allUnitTexts, imageNames) {
       sourceLanguageGuess: '',
       glossary,
       terminology: Array.isArray(artifact.terminology) ? artifact.terminology : [],
-      geoReplacements: Array.isArray(artifact.geoReplacements) ? artifact.geoReplacements : [],
+      geoReplacements,
       // A partial shard result may omit the old country/city vocabulary from
       // the failed shard. Keep translating, but never give that output a green
       // GEO sign-off.
-      geoArtifactUnavailable: artifact.artifactIncomplete === true,
+      geoArtifactUnavailable: geoUnavailable,
       tone: artifact.tone || '',
       pricingWording: artifact.pricingWording || '',
       formFactor,
@@ -437,12 +599,16 @@ async function buildBrief(params, allUnitTexts, imageNames) {
   // Fallback: original thin brief (300-sample). Same person->name glossary and
   // offer-name detection as before — never worse than the pre-artifact pipeline.
   const sample = (allUnitTexts || []).slice(0, 300);
-  const [sourceOfferNames, glossary] = await Promise.all([
+  const [sourceOfferNames, glossary, geoReplacements] = await Promise.all([
     getSourceOfferNames(sample).catch(() => []),
-    buildNameGlossary(sample, localeRules, params).catch(() => ({}))
+    buildNameGlossary(sample, localeRules, params).catch(() => ({})),
+    // Even without the artifact the job must still know which country/cities to
+    // replace — otherwise the translator just renders them into the target
+    // language and the landing keeps talking about the source GEO.
+    getGeoReplacements(allUnitTexts || [], localeRules, params).catch(() => [])
   ]);
   const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], sourceOfferNames);
-  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], geoReplacements: [], geoArtifactUnavailable: true, tone: '', pricingWording: '', formFactor, notes: '', via: 'brief' };
+  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], geoReplacements, geoArtifactUnavailable: !geoReplacements.length, tone: '', pricingWording: '', formFactor, notes: '', via: 'brief' };
 }
 
 // Collect candidate person-name mentions across the source text. We gather ALL
@@ -621,4 +787,4 @@ Return strict JSON: { "verdict": "ok" | "review", "message": "..." }`;
   } catch { return { verdict: 'ok', message: '' }; }
 }
 
-module.exports = { buildBrief, buildSiteArtifact, polishFile, repairFormFactorFragments, finalSignoff, getFormFactorArtifact };
+module.exports = { buildBrief, buildSiteArtifact, polishFile, repairFormFactorFragments, finalSignoff, getFormFactorArtifact, getGeoReplacements, auditLocaleResidue, artifactPrompt, artifactHasContent };

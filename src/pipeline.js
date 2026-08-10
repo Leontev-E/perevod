@@ -20,7 +20,7 @@ const imageAgent = require('./agents/imageAgent');
 const { shouldSynthesizeFormPackage } = require('./imageFormPolicy');
 const lessons = require('./lessons');
 const { injectFormKit } = require('./formkits/inject');
-const { enforceGeoConsistency, verifyGeoConsistency, enforceGeoSignoff } = require('./geoConsistency');
+const { enforceGeoConsistency, verifyGeoConsistency, enforceGeoSignoff, applyReplacements } = require('./geoConsistency');
 const {
   resolveFormFactorConsistency,
   verifyFormFactor,
@@ -182,6 +182,34 @@ async function runJob(job) {
       if (enf.hits) log(id, 'progress', `Согласованность (детерм.): ${enf.hits} правок имён/терминов`);
       const geoEnf = enforceGeoConsistency(translations, brief);
       if (geoEnf.hits) log(id, 'progress', `GEO (детерм.): ${geoEnf.hits} остаточных упоминаний исходного гео заменено`);
+
+      // GEO/name audit of the FINISHED copy. The brief's map is built from the
+      // SOURCE text, so it cannot see residue the translator itself created:
+      // the old country rendered into the target language ("Polska" -> Romanian
+      // "Polonia") or a half-localized person ("Ioana Kowalska"). This pass reads
+      // the translated fragments and applies point corrections.
+      try {
+        const audit = await controller.auditLocaleResidue(
+          Object.values(translations), job.params, brief.localeRules || {},
+          { protect: brief.sourceOfferNames || [] }
+        );
+        report.localeAudit = { proposed: audit.length, geo: 0, person: 0, applied: 0 };
+        if (audit.length) {
+          const pairs = audit.map(r => ({ source: r.from, target: r.to }));
+          const applied = applyReplacements(translations, pairs, {
+            minLength: 3,
+            protect: [job.params.offerName, ...(brief.sourceOfferNames || [])],
+          });
+          report.localeAudit.geo = audit.filter(r => r.kind === 'geo').length;
+          report.localeAudit.person = audit.filter(r => r.kind === 'person').length;
+          report.localeAudit.applied = applied.hits;
+          report.localeAudit.items = audit.slice(0, 60);
+          log(id, 'progress', `Гео/имена (проверка результата): ${audit.length} правок (гео ${report.localeAudit.geo}, имена ${report.localeAudit.person}) в ${applied.hits} фрагм.`);
+        }
+      } catch (e) {
+        log(id, 'warn', `Проверка гео/имён в результате не выполнена: ${e.message}`);
+      }
+
       // Consistency VERIFICATION (measured invariant): TM integrity + residual
       // brand/name leaks after enforcement. Reported to the human sign-off.
       const vc = verifyConsistency(allUnits, translations, brief, job.params);

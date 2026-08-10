@@ -19,6 +19,21 @@ const { isRefusal } = require('../refusal');
 
 const MAX_UNITS_PER_BATCH = parseInt(process.env.TEXT_BATCH_UNITS || '10', 10);
 
+// ONE GEO contract, shared by every tier. It used to live only inside the full
+// Claude system prompt, so when the Claude endpoint went down (kie, 2026-08-05)
+// every job fell through to the GPT/chat/single tiers, which were told merely to
+// "localize cities and names" — and those tiers dutifully TRANSLATED the source
+// country instead of replacing it (Polish "Polska" -> Romanian "Polonia").
+function geoDirective(params, brief) {
+  const lr = (brief && brief.localeRules) || {};
+  const cities = lr.cityExamples ? ' (use real ones, e.g. ' + JSON.stringify(lr.cityExamples) + ')' : '';
+  const names = lr.nameExamples ? ' (e.g. ' + JSON.stringify(lr.nameExamples) + ')' : '';
+  return `GEO — the page must read as if it were written for ${params.country}: country shown to users = ${lr.countryNativeName || params.country}; phone numbers/prefixes = ${lr.phonePrefix || 'local code of ' + params.country}${lr.phoneExample ? ' (e.g. ' + lr.phoneExample + ')' : ''}. ` +
+    `REPLACE — do not merely translate — every country, region, demonym and city of the SOURCE country with the ${params.country} equivalent${cities}: a sentence about the source country must become a sentence about ${lr.countryNativeName || params.country}, and its cities must become ${params.country} cities. ` +
+    `Adapt ALL personal names in reviews/testimonials/expert quotes to names common in ${params.country}${names} — first name AND surname together, never a hybrid of a local first name with the original foreign surname. Keep one person's name identical in every fragment. ` +
+    `Exception: leave a country that is named as the product's origin/manufacturing or a research institution when it works as a quality claim.`;
+}
+
 function systemPrompt(params, brief) {
   const b = brief || {};
   const lr = b.localeRules || {};
@@ -35,7 +50,7 @@ formFactorDirective(params, b),
 free
   ? `PRICING: this is a FREE giveaway (price "${params.newPrice}", ${params.discount} off). Use natural free wording; do NOT say the user pays and do NOT contradictorily mix "free" with "discount". If the source shows a specific price or a partial discount, convert it to free wording.`
   : `PRICING: current price "${params.newPrice}" ${params.currency}; old/crossed-out "${params.oldPrice}" ${params.currency}; discount "${params.discount}". Apply wherever a price/discount appears. IMPORTANT: if the source presents the product as free / gratis / "100%" / "0" cost, you MUST convert that to this PAID promo — write "${params.newPrice} ${params.currency}" and "${params.discount}" off; never keep "free"/"gratis"/"100%"/"0" for the product price.`,
-`GEO: country shown to users = ${lr.countryNativeName || params.country}; phone numbers/prefixes = ${lr.phonePrefix || 'local code of ' + params.country}${lr.phoneExample ? ' (e.g. ' + lr.phoneExample + ')' : ''}. Replace any source city with real cities of ${params.country}${lr.cityExamples ? ' (e.g. ' + JSON.stringify(lr.cityExamples) + ')' : ''}. Adapt ALL personal names in reviews/testimonials to names common in ${params.country}${lr.nameExamples ? ' (e.g. ' + JSON.stringify(lr.nameExamples) + ')' : ''}.`,
+geoDirective(params, brief),
 `LANGUAGE: output must be 100% in ${langDirective(params)}. Never leave text in the source language or any third language.`,
 `CONSISTENCY: when a fragment contains a person name or a recurring term given in the message's "Person names"/"Terms" hints, use EXACTLY that target — identically in every fragment. One person = one localized name across the whole page; one recurring phrase = one target wording.`,
 b.tone ? `VOICE: keep this register consistent — ${b.tone}` : '',
@@ -112,7 +127,7 @@ async function callClaude(batch, params, brief, minimal) {
   const hints = relevantHintsLine(batch, brief);
   const formLine = formFactorDirective(params, brief);
   const header = minimal
-    ? `Target language: ${langDirective(params)} (${params.country}). Product name: ${params.offerName}. Price now ${params.newPrice} ${params.currency}, was ${params.oldPrice} ${params.currency}.${formLine ? '\n' + formLine : ''}${hints}\nTranslate each text. Call the translations tool with an entry for EVERY id.\n`
+    ? `Target language: ${langDirective(params)} (${params.country}). Product name: ${params.offerName}. Price now ${params.newPrice} ${params.currency}, was ${params.oldPrice} ${params.currency}.${formLine ? '\n' + formLine : ''}\n${geoDirective(params, brief)}${hints}\nTranslate each text. Call the translations tool with an entry for EVERY id.\n`
     : `Translate/localize these fragments. Call the translations tool with a target for all ${batch.length} ids.${hints}\n\n`;
   const messages = [{ role: 'user', content: header + JSON.stringify(payload) }];
   // Structured output via a forced tool call (clean id->text map, no prefill/
@@ -150,7 +165,7 @@ async function callGpt(batch, params, brief) {
 (formFactorDirective(params, b) ? formFactorDirective(params, b) + '\n' : '') +
 (free ? `Pricing: FREE giveaway (price ${params.newPrice}); use free wording, no "discount".\n`
       : `Pricing: now ${params.newPrice} ${params.currency}, was ${params.oldPrice} ${params.currency}, ${params.discount} off.\n`) +
-`GEO: country=${lr.countryNativeName || params.country}, phone prefix=${lr.phonePrefix || 'local'}; localize cities and personal names to ${params.country}. Output 100% in ${langDirective(params)}.\n` +
+geoDirective(params, brief) + `\nOutput 100% in ${langDirective(params)}.\n` +
 (hints ? hints + '\n' : '') +
 `Preserve KIEPHP<n>ENDK tokens, {vars}, %s, HTML tags/entities and URLs verbatim.\n` +
 `Return ONLY a JSON object { "<id>": "<translation>" } covering all ${payload.length} ids.\n\n` + JSON.stringify(payload);
@@ -171,7 +186,8 @@ async function callChatModel(model, batch, params, brief) {
   const hints = relevantHintsLine(batch, brief);
   const user =
 `Translate every "text" into natural ${langDirective(params)} for ${params.country}. Render the product as "${params.offerName}"${(b.sourceOfferNames && b.sourceOfferNames.length) ? ` (replacing old name(s) ${JSON.stringify(b.sourceOfferNames)})` : ''}. ` +
-`${b.pricingMode === 'free' ? 'The product is offered at no cost.' : `Price ${params.newPrice} ${params.currency}.`} Country=${lr.countryNativeName || params.country}, phone=${lr.phonePrefix || 'local'}; localize cities/names. Output 100% ${langDirective(params)}. Preserve KIEPHP<n>ENDK, {vars}, HTML, URLs.\n` +
+`${b.pricingMode === 'free' ? 'The product is offered at no cost.' : `Price ${params.newPrice} ${params.currency}.`} Output 100% ${langDirective(params)}. Preserve KIEPHP<n>ENDK, {vars}, HTML, URLs.\n` +
+geoDirective(params, brief) + '\n' +
 (formFactorDirective(params, b) ? formFactorDirective(params, b) + '\n' : '') +
 (hints ? hints : '') +
 `Return ONLY JSON {"<id>":"<translation>"} for all ${payload.length} ids.\n` + JSON.stringify(payload);
@@ -186,12 +202,12 @@ async function callChatModel(model, batch, params, brief) {
 // replies with a refusal instead of a translation (which must NOT be inserted).
 
 function singleSysNeutral(params, brief) {
-  const b = brief || {}; const lr = b.localeRules || {};
+  const b = brief || {};
   return `Translate the user's single text fragment into natural ${langDirective(params)} for ${params.country}. Output ONLY the translated text — no quotes, no notes, no commentary. ` +
     `Render the product as "${params.offerName}"${(b.sourceOfferNames && b.sourceOfferNames.length) ? ` (replacing "${b.sourceOfferNames.join('", "')}")` : ''}. ` +
     `${formFactorDirective(params, b)} ` +
     `${b.pricingMode === 'free' ? 'If pricing is mentioned, it is free of charge.' : ''} ` +
-    `Use cities/personal names typical of ${params.country}; phone prefix ${lr.phonePrefix || 'local'}. ` +
+    `${geoDirective(params, brief)} ` +
     `Keep any KIEPHP<digits>ENDK tokens, {vars}, %s, HTML tags/entities and URLs exactly.`;
 }
 function singleSysRepair(params, brief) {
@@ -223,17 +239,27 @@ async function callClaudeSingle(unit, params, brief) {
 // fallbacks (DeepSeek/Grok, GPT 5.5) on the remainder, then split down to singles
 // (which use plain-text translation to defeat batch-level refusals).
 async function translateChunk(batch, params, brief, depth) {
+  // When the Claude endpoint is down (whole-endpoint breaker), starting with it
+  // only burns wall-clock on every batch and every single fragment.
+  const claudeDown = kie.claudeLikelyDown();
   if (batch.length === 1) {
     const out = {};
-    try { const t = await callClaudeSingle(batch[0], params, brief); if (t != null) out[batch[0].gid] = t; } catch { /* noop */ }
-    if (out[batch[0].gid] == null) {
-      for (const model of CHAT_FALLBACKS) { try { Object.assign(out, await callChatModel(model, batch, params, brief)); } catch { /* skip */ } if (out[batch[0].gid] != null) break; }
+    const gid = batch[0].gid;
+    if (claudeDown) { try { Object.assign(out, await callGpt(batch, params, brief)); } catch { /* noop */ } }
+    if (out[gid] == null) {
+      try { const t = await callClaudeSingle(batch[0], params, brief); if (t != null) out[gid] = t; } catch { /* noop */ }
     }
-    if (out[batch[0].gid] == null) { try { Object.assign(out, await callGpt(batch, params, brief)); } catch { /* noop */ } }
+    if (out[gid] == null) {
+      for (const model of CHAT_FALLBACKS) { try { Object.assign(out, await callChatModel(model, batch, params, brief)); } catch { /* skip */ } if (out[gid] != null) break; }
+    }
+    if (out[gid] == null) { try { Object.assign(out, await callGpt(batch, params, brief)); } catch { /* noop */ } }
     return out;
   }
   let out = {};
-  try { out = await callClaude(batch, params, brief, depth >= 1); } catch { out = {}; }
+  if (claudeDown) { try { out = await callGpt(batch, params, brief); } catch { out = {}; } }
+  if (batch.some(u => out[u.gid] == null)) {
+    try { Object.assign(out, await callClaude(batch, params, brief, depth >= 1)); } catch { /* keep what we have */ }
+  }
   let missing = batch.filter(u => out[u.gid] == null);
   if (!missing.length) return out;
 
@@ -328,4 +354,4 @@ async function retranslateFlagged(units, params, brief, reason) {
   return translations;
 }
 
-module.exports = { translateUnits, retranslateFlagged, systemPrompt, makeBatches, relevantHintsLine };
+module.exports = { translateUnits, retranslateFlagged, systemPrompt, makeBatches, relevantHintsLine, geoDirective };

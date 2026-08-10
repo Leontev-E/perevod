@@ -75,14 +75,23 @@ function authHeaders(extra = {}) {
 const claudeBreakers = new Map(); // model -> { fails, until }
 function claudeBreakerFor(model) { let b = claudeBreakers.get(model); if (!b) { b = { fails: 0, until: 0 }; claudeBreakers.set(model, b); } return b; }
 function claudeOpen(model) { return Date.now() < claudeBreakerFor(model).until; }
-function claudeNoteFail(model) { const b = claudeBreakerFor(model); if (++b.fails >= 4) b.until = Date.now() + 90000; }
-function claudeNoteOk(model) { const b = claudeBreakerFor(model); b.fails = 0; b.until = 0; }
+function claudeNoteFail(model) { const b = claudeBreakerFor(model); if (++b.fails >= 4) b.until = Date.now() + 90000; endpointNoteFail(); }
+function claudeNoteOk(model) { const b = claudeBreakerFor(model); b.fails = 0; b.until = 0; claudeEndpoint.fails = 0; claudeEndpoint.until = 0; }
+
+// Endpoint-level breaker. The per-model breakers each need their own 4 failures
+// before they trip, so a whole-endpoint outage (kie's /claude/v1/messages has
+// answered HTTP 500 for every model since 2026-08-05) still burned retries on
+// every model, on every batch, for the length of a job. When the endpoint itself
+// looks dead, callers can skip the Claude tier outright and go to a live one.
+const claudeEndpoint = { fails: 0, until: 0 };
+function endpointNoteFail() { if (++claudeEndpoint.fails >= 3) claudeEndpoint.until = Date.now() + 600000; }
+function claudeLikelyDown() { return Date.now() < claudeEndpoint.until; }
 
 async function claude({ system, messages, maxTokens = 8000, temperature, model, thinkingFlag, timeoutMs, retries = 4, tools, tool_choice }) {
   const mdl = model || cfg.kie.claudeModel;
   // When THIS model's breaker is open, fail fast — callers already have a
   // multi-tier fallback (chat models / GPT 5.5). Throwing short-circuits cleanly.
-  if (claudeOpen(mdl)) {
+  if (claudeOpen(mdl) || claudeLikelyDown()) {
     const e = new Error('claude circuit open: ' + mdl); e.breaker = true; throw e;
   }
   const body = { model: mdl, max_tokens: maxTokens, messages };
@@ -219,12 +228,21 @@ async function gptToolJson({
 
 // ---- OpenAI-compatible chat completions (Grok / DeepSeek / etc.) --------------
 // Used as a less-censored TEXT fallback. Returns reply text (or throws).
+// Models this route has already rejected as unsupported. As of 2026-08-10 kie
+// answers `{"code":404,"msg":"This feature is currently not supported"}` for
+// deepseek-chat — a permanent "no", not a transient outage, so re-asking once
+// per batch for the whole job is pure latency.
+const chatUnsupported = new Set();
 async function chatCompletion(model, messages, { maxTokens = 8000, temperature = 0.2 } = {}) {
+  if (chatUnsupported.has(model)) throw new Error('chat ' + model + ': unsupported on this account');
   const json = await fetchJson('https://api.kie.ai/api/v1/chat/completions', {
     method: 'POST', headers: authHeaders(),
     body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature })
   }, { retries: 1, timeoutMs: 180000 });
-  if (json && typeof json.code === 'number' && json.code >= 400) throw new Error('chat ' + model + ': ' + (json.msg || json.code));
+  if (json && typeof json.code === 'number' && json.code >= 400) {
+    if (json.code === 404 || /not supported/i.test(String(json.msg || ''))) chatUnsupported.add(model);
+    throw new Error('chat ' + model + ': ' + (json.msg || json.code));
+  }
   const c = json && json.choices && json.choices[0] && json.choices[0].message;
   return (c && (c.content || '')) || '';
 }
@@ -450,7 +468,7 @@ function extractJson(text) {
 }
 
 module.exports = {
-  claude, claudeJson, claudeToolJson, gpt, gptJson, gptToolJson, orchestrateJson, chatCompletion,
+  claude, claudeJson, claudeToolJson, claudeLikelyDown, gpt, gptJson, gptToolJson, orchestrateJson, chatCompletion,
   uploadBase64, createImageTask, pollImageTask, grokEditImage, editImageFallback, downloadBuffer,
   extractJson, fetchJson
 };

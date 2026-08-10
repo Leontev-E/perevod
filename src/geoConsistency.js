@@ -16,8 +16,9 @@ function boundaryRe(value, flags = 'iu') {
   catch { return new RegExp(`\\b${escaped}\\b`, flags.replace('u', '')); }
 }
 
-function normalizeGeoReplacements(brief) {
+function normalizeGeoReplacements(brief, { minLength = 4, protect = [] } = {}) {
   const source = brief && Array.isArray(brief.geoReplacements) ? brief.geoReplacements : [];
+  const blocked = new Set(protect.map(p => clean(p).toLocaleLowerCase()).filter(Boolean));
   const seen = new Set();
   const out = [];
   for (const item of source) {
@@ -26,20 +27,27 @@ function normalizeGeoReplacements(brief) {
     if (!from || !target || from.length > 120 || target.length > 120) continue;
     // Two/three-letter codes and abbreviations are too ambiguous for a blind
     // rewrite, but uppercase occurrences are still useful postflight evidence.
-    if (from.length < 4 && from !== from.toLocaleUpperCase()) continue;
+    if (from.length < minLength && from !== from.toLocaleUpperCase()) continue;
     if (from.toLocaleLowerCase() === target.toLocaleLowerCase()) continue;
     if (/https?:\/\/|[<>{}]/i.test(from + target)) continue;
+    // The offer name and other pinned terms must survive every pass — a rewrite
+    // that renames the product is far worse than a residual city name.
+    if (blocked.has(from.toLocaleLowerCase())) continue;
     const key = from.toLocaleLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ source: from, target, safeToReplace: from.length >= 4 });
+    out.push({ source: from, target, safeToReplace: from.length >= minLength });
     if (out.length >= 200) break;
   }
   return out;
 }
 
-function enforceGeoConsistency(translations, brief) {
-  const rules = normalizeGeoReplacements(brief)
+// Apply source->target term replacements to a {id: text} map, outside protected
+// tokens (placeholders / HTML tags / URLs) and skipping technical fragments.
+// Shared by the brief-driven GEO enforcement and by the post-translation locale
+// audit, so both obey exactly the same safety rules.
+function applyReplacements(translations, pairs, { minLength = 4, protect = [] } = {}) {
+  const rules = normalizeGeoReplacements({ geoReplacements: pairs }, { minLength, protect })
     .filter(rule => rule.safeToReplace)
     .sort((a, b) => b.source.length - a.source.length);
   const bySource = new Map(rules.map(rule => [rule.source.toLocaleLowerCase(), rule.target]));
@@ -67,6 +75,10 @@ function enforceGeoConsistency(translations, brief) {
     }
   }
   return { hits, rules: rules.length };
+}
+
+function enforceGeoConsistency(translations, brief) {
+  return applyReplacements(translations, (brief && brief.geoReplacements) || []);
 }
 
 function verifyGeoConsistency(translations, brief) {
@@ -152,6 +164,7 @@ function enforceGeoSignoff(signoff, report) {
 
 module.exports = {
   normalizeGeoReplacements,
+  applyReplacements,
   enforceGeoConsistency,
   verifyGeoConsistency,
   enforceGeoSignoff,
