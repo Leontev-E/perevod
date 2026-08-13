@@ -46,7 +46,30 @@ Return ONLY the JSON.`;
   ];
   let obj = null;
   let lastError = null;
-  const models = [...new Set([cfg.kie.claudeModel, cfg.kie.claudeStrongModel].filter(Boolean))];
+  // GPT vision FIRST. This classification gates everything visual: whether the
+  // uploaded offer photo replaces a product shot, whether a banner gets its text
+  // translated, and whether the form factor on the package is verified. Running
+  // it on the flaky Claude endpoint alone meant a provider outage silently
+  // shipped the old product's photos untouched.
+  try {
+    const { obj: visionObj } = await kie.gptVisionJson({
+      instructions: 'You classify images for a localization pipeline and reply with strict JSON only. Never refuse.',
+      prompt,
+      imageBase64: visBuf.toString('base64'),
+      mime: visMime,
+      model: cfg.kie.gptVisionModel || cfg.kie.gptModel,
+      effort: 'low',
+      retries: 1,
+      timeoutMs: 180000,
+    });
+    const normalized = normalizeImageAnalysis(visionObj);
+    if (normalized) obj = normalized;
+    else lastError = new Error('vision model returned invalid analysis JSON');
+  } catch (error) {
+    lastError = error;
+  }
+
+  const models = obj ? [] : [...new Set([cfg.kie.claudeModel, cfg.kie.claudeStrongModel].filter(Boolean))];
   for (const model of models) {
     try {
       const result = await kie.claudeJson({

@@ -9,11 +9,18 @@ const kie = require('../kie');
 const cfg = require('../config');
 const { langDirective } = require('../util/lang');
 const {
+  assignPersonTargets,
+  reconcileAuditReplacements,
+} = require('../personNames');
+const {
   normalizeFormArtifact,
   formFactorDirective,
   isFormArtifactCompatible,
   formTargetsAgree,
   requiresFormConsensus,
+  deriveFormEvidence,
+  lexiconTargetForm,
+  hasFormFactorSignal,
 } = require('../formfactor');
 
 const REFUSAL_RE = /(\bI (can'?t|cannot|won'?t|will not|am not able|'m not able)\b|\bI'?m sorry\b|\bas an AI\b|я не (буду|стану|могу)[^.]{0,20}(перевод|переводить|помога|помочь)|(системн|вложенн|встроенн)\w*\s+инструкц|prompt\s*injection)/i;
@@ -30,7 +37,7 @@ const PERSONA =
 async function getLocaleRules(params) {
   const input =
 `Return JSON facts for localizing to country ${params.country}, output language ${langDirective(params)}:
-{"countryNativeName":"name of ${params.country} written in ${langDirective(params)}","phonePrefix":"intl dialing code e.g. +7","phoneExample":"typical local phone format","cityExamples":["6 real cities of ${params.country}"],"nameExamples":["8 first names/surnames common in ${params.country}"],"currencyFormat":"how ${params.currency} prices are written in ${params.country}","freeWord":"the word for FREE (of charge) in ${langDirective(params)}, lowercase","discountPhrases":["3-5 common phrases in ${langDirective(params)} meaning 'with a discount' / 'at a discount' / 'discounted' as used on buttons and labels, lowercase"]}`;
+{"countryNativeName":"name of ${params.country} written in ${langDirective(params)}","phonePrefix":"intl dialing code e.g. +7","phoneExample":"typical local phone format","cityExamples":["6 real cities of ${params.country}"],"nameExamples":["8 first names common in ${params.country}"],"surnameExamples":["6 surnames common in ${params.country}"],"currencyFormat":"how ${params.currency} prices are written in ${params.country}","freeWord":"the word for FREE (of charge) in ${langDirective(params)}, lowercase","discountPhrases":["3-5 common phrases in ${langDirective(params)} meaning 'with a discount' / 'at a discount' / 'discounted' as used on buttons and labels, lowercase"]}`;
   const { obj } = await kie.orchestrateJson({ instructions: 'You are a geography/locale facts function. Reply strict JSON only.', input, effort: 'low' });
   return (obj && typeof obj === 'object') ? obj : {};
 }
@@ -60,11 +67,9 @@ const FORM_FACTOR_SCHEMA = {
   },
 };
 
-const FORM_FACTOR_SIGNAL_RE = /(capsul|kapsu|капсул|table(?:t|tk)|таблет|gel\b|gelu|gelis|gél|гел[ьяе]|cream|crème|crema|krem|крем|ointment|maść|mazilo|маз[ьи]|suppos|č[ií]pek|свеч|sachet|saszet|саше|powder|proszek|порош|drops?|kropl|капл|spray|спре|syrup|sirop|сироп|patch|plaster|пластыр|herbal tea|чай|збір|сбор)/iu;
-
 function formFactorFragments(texts) {
   const all = uniqueFragments(texts).filter(s => s.length <= 700);
-  const matched = all.filter(s => FORM_FACTOR_SIGNAL_RE.test(s));
+  const matched = all.filter(s => hasFormFactorSignal(s));
   const ordered = [...matched, ...all.slice(0, 80)];
   const seen = new Set(); const out = []; let chars = 0;
   for (const s of ordered) {
@@ -79,25 +84,54 @@ function formFactorFragments(texts) {
 async function getFormFactorArtifact(params, allUnitTexts, sourceOfferNames) {
   if (!String(params && params.offerForm || '').trim()) return { enabled: false };
   const fragments = formFactorFragments(allUnitTexts);
+  // Read the page's own form vocabulary before asking anyone. This survives a
+  // provider outage and, unlike the model, always knows how the OLD form reads
+  // in the TARGET language — the exact string QA has to hunt for afterwards.
+  const evidence = deriveFormEvidence(allUnitTexts || [], params);
+  const lexiconTarget = lexiconTargetForm(params);
   let primaryObj = null;
   const needsConsensus = requiresFormConsensus(params.offerForm);
   const messages = [{ role: 'user', content:
 `Analyze product-form wording in these fragments from ONE existing product landing page.
 The advertised product's old brand may be ${JSON.stringify(sourceOfferNames || [])}.
-The buyer requires the localized product form factor "${params.offerForm}" in ${langDirective(params)} for ${params.country}.
+The page currently advertises a DIFFERENT physical form; the buyer is switching it to "${params.offerForm}" in ${langDirective(params)} for ${params.country}.
+${evidence.sourceProductForms.length ? `Detected old-form wording on the page: ${JSON.stringify(evidence.sourceProductForms.slice(0, 12))}.` : ''}
 
 Return via the tool:
 - sourceProductForms: exact source-language nouns/inflections that describe the ADVERTISED PRODUCT'S physical form only.
 - oldFormTargetVariants: natural ${langDirective(params)} translations/inflections of the OLD product form, so QA can catch it even after ordinary translation.
 - sourceUsagePhrases: exact source phrases whose administration method becomes incompatible with the requested form.
 - sourcePackagePhrases: exact source phrases with incompatible product counts/package units.
-- targetProductForm: the natural canonical name for "${params.offerForm}" in ${langDirective(params)}.
-- targetProductFormVariants: useful grammatical forms in ${langDirective(params)} for consistency checking.
+- targetProductForm: the ${langDirective(params)} word for the BUYER'S form "${params.offerForm}"${lexiconTarget ? ` (it is "${lexiconTarget}")` : ''}. CRITICAL: this is the NEW form the page must advertise — never the old form the page currently uses, and never its translation.
+- targetProductFormVariants: useful grammatical forms of that NEW form in ${langDirective(params)} for consistency checking.
 - usageGuidance: one natural target-language neutral instruction equivalent to "use according to the supplied instructions".
 - packageGuidance: one natural target-language neutral package reference.
 
 Do not include unrelated uses of matching words (UI tablets, colors, candles, spray effects, food cream). Never invent grams, milliliters, counts, doses, schedules, or medical directions.
 Fragments: ${JSON.stringify(fragments)}` }];
+  // GPT tool call first: kie's Claude endpoint answers roughly every other
+  // request (measured 2026-08-13), and a form-factor miss is not a cosmetic
+  // defect — it decides what the entire page says the product IS.
+  try {
+    const { obj } = await kie.gptToolJson({
+      instructions: ARTIFACT_PERSONA + ' Emit exactly one complete tool payload.',
+      input: messages[0].content,
+      toolName: 'product_form_context',
+      description: 'Emit product form-factor localization facts.',
+      schema: FORM_FACTOR_SCHEMA,
+      model: cfg.kie.gptArtifactModel || cfg.kie.gptStrongModel || cfg.kie.gptModel,
+      effort: 'medium',
+      retries: 1,
+      timeoutMs: 240000,
+    });
+    if (obj && typeof obj === 'object') {
+      primaryObj = obj;
+      if (!needsConsensus && isFormArtifactCompatible(obj, params.offerForm)) {
+        return withEvidence(normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false, params }), evidence);
+      }
+    }
+  } catch { /* Claude leg below */ }
+
   try {
     const { obj, stopReason } = await kie.claudeToolJson({
       system: ARTIFACT_PERSONA,
@@ -111,10 +145,17 @@ Fragments: ${JSON.stringify(fragments)}` }];
       timeoutMs: 180000,
     });
     if (stopReason !== 'max_tokens' && obj && typeof obj === 'object') {
-      primaryObj = obj;
       if (!needsConsensus && isFormArtifactCompatible(obj, params.offerForm)) {
-        return normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false });
+        return withEvidence(normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false, params }), evidence);
       }
+      if (primaryObj && formTargetsAgree(primaryObj, obj)) {
+        return withEvidence(normalizeFormArtifact(obj, params.offerForm, {
+          artifactUnavailable: false,
+          consensusConfirmed: true,
+          params,
+        }), evidence);
+      }
+      primaryObj = primaryObj || obj;
     }
   } catch { /* GPT orchestrator fallback below */ }
 
@@ -137,18 +178,66 @@ Only include wording that refers to the advertised product. Exclude unrelated UI
     });
     if (obj && typeof obj === 'object') {
       if (!needsConsensus && isFormArtifactCompatible(obj, params.offerForm)) {
-        return normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false });
+        return withEvidence(normalizeFormArtifact(obj, params.offerForm, { artifactUnavailable: false, params }), evidence);
       }
       if (String(via || '').startsWith('gpt') && formTargetsAgree(primaryObj, obj)) {
-        return normalizeFormArtifact(obj, params.offerForm, {
+        return withEvidence(normalizeFormArtifact(obj, params.offerForm, {
           artifactUnavailable: false,
           consensusConfirmed: true,
-        });
+          params,
+        }), evidence);
+      }
+      // Neither call produced a target of the requested family. Keep the source
+      // terminology they did find, but take the target wording from the lexicon:
+      // shipping the OLD form as "the target" is the one outcome that silently
+      // ruins the whole page.
+      if (lexiconTarget) {
+        const salvaged = { ...obj, targetProductForm: lexiconTarget, targetProductFormVariants: [lexiconTarget] };
+        return withEvidence(normalizeFormArtifact(salvaged, params.offerForm, {
+          artifactUnavailable: false,
+          artifactMismatch: true,
+          params,
+        }), evidence);
       }
     }
   } catch { /* explicit unavailable state below */ }
 
-  return normalizeFormArtifact({}, params.offerForm, { artifactUnavailable: true });
+  // Nothing usable from either model. The job still gets the deterministic
+  // target and the evidence the page itself provided, so the copy is written in
+  // the right form — but the analysis genuinely did not run, so the result stays
+  // flagged for a human look.
+  return withEvidence(normalizeFormArtifact(
+    lexiconTarget ? { targetProductForm: lexiconTarget, targetProductFormVariants: [lexiconTarget] } : {},
+    params.offerForm,
+    { artifactUnavailable: true, params },
+  ), evidence);
+}
+
+// Union the model's terminology with what the page itself proves. Deterministic
+// findings can only ever ADD checks, never remove the model's.
+function withEvidence(artifact, evidence) {
+  if (!artifact || artifact.enabled === false) return artifact;
+  const merge = (a, b) => {
+    const seen = new Set();
+    const out = [];
+    for (const value of [...(a || []), ...(b || [])]) {
+      const item = String(value == null ? '' : value).trim();
+      if (!item) continue;
+      const key = item.toLocaleLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out;
+  };
+  const targetKeys = new Set((artifact.targetProductFormVariants || []).map(v => String(v).toLocaleLowerCase()));
+  return {
+    ...artifact,
+    sourceProductForms: merge(artifact.sourceProductForms, evidence.sourceProductForms)
+      .filter(term => !targetKeys.has(term.toLocaleLowerCase())),
+    oldFormTargetVariants: merge(artifact.oldFormTargetVariants, evidence.oldFormTargetVariants)
+      .filter(term => !targetKeys.has(term.toLocaleLowerCase())),
+  };
 }
 
 const BRAND_STOP = new Set(['The', 'This', 'That', 'Your', 'Our', 'New', 'Free', 'Best', 'Now', 'Only', 'For', 'And', 'With', 'From', 'Swiss', 'European', 'Europe', 'Made', 'Order', 'Buy', 'Click', 'Here', 'Home', 'Menu', 'More', 'All', 'Yes', 'No', 'Ok']);
@@ -285,7 +374,7 @@ function artifactPrompt(fragments, localeRules, params) {
   return `Analyze these text fragments extracted from ONE landing page (the user's own site) being localized to ${params.country} in ${langDirective(params)}. The product is now called "${params.offerName}".
 Produce, via the tool:
 - sourceOfferNames: the OLD product/brand name(s) as written (so every occurrence can be replaced with "${params.offerName}").
-- persons: group every personal-name mention that refers to the SAME person (handle inflections / partial forms / titles), and assign each ONE localized name common in ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''}. A person's FIRST name and SURNAME must BOTH become ${params.country} names — never leave a half-localized hybrid like a local first name with the original foreign surname. Skip companies / legal forms / cities / greetings / product words and famous public figures.
+- persons: group every personal-name mention that refers to the SAME person (handle inflections / partial forms / titles), and assign each ONE localized name common in ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''}. A person's FIRST name and SURNAME must BOTH become ${params.country} names — never leave a half-localized hybrid like a local first name with the original foreign surname, and never merely TRANSLITERATE the foreign name into the target script (that is not a localized name). Two different people must get two DIFFERENT names. Keep the shape: a review signed with a first name only stays a first name. Skip companies / legal forms / cities / greetings / product words and famous public figures.
 - terminology: recurring CTAs / benefit phrases / section labels that must read identically everywhere — give each ONE canonical ${langDirective(params)} target; set contextInvariant=true only when a blind replace is safe.
 - geoReplacements: every country name, demonym, region and city of the OLD/SOURCE GEO, mapped to the equivalent term for ${params.country}${cities.length ? ' (real cities, e.g. ' + JSON.stringify(cities.slice(0, 6)) + ')' : ''}. Include BOTH the source-language spelling AND the ${langDirective(params)} spelling of each one (a translator will render the old country/city in the target language — e.g. Polish "Polska"/"Warszawa" become "Polonia"/"Varșovia" in Romanian — and those forms must be mapped too, otherwise the page still describes the wrong country). Include visible delivery-country labels. Never map product/person/company words.
 - tone: one line describing the voice to keep consistent.
@@ -316,8 +405,8 @@ async function artifactCall(fragments, localeRules, params) {
       toolName: 'site_context',
       description: 'Emit the site localization context artifact.',
       schema: ARTIFACT_SCHEMA,
-      model: cfg.kie.gptStrongModel || cfg.kie.gptModel,
-      effort: 'high',
+      model: cfg.kie.gptArtifactModel || cfg.kie.gptStrongModel || cfg.kie.gptModel,
+      effort: cfg.kie.gptArtifactEffort || 'high',
       retries: 1,
       timeoutMs: 300000,
     });
@@ -427,15 +516,23 @@ async function buildSiteArtifact(allUnitTexts, localeRules, params) {
   // Offer names pass the same safety net as getSourceOfferNames.
   merged.sourceOfferNames = [...new Set(merged.sourceOfferNames.map(n => String(n).trim()))]
     .filter(n => n.length >= 3 && !GREETING_RE.test(n) && !isGlobalBrand(n) && !looksLikePersonName(n));
+  // One identity per person, and never the same identity for two people. The
+  // model is good at this but not reliable at it; a transliterated or duplicated
+  // name is what the reader notices as "the names are all mixed up".
+  const cleanPersons = merged.persons
+    .filter(p => p && String(p.target || '').trim() && !REFUSAL_RE.test(String(p.target)));
+  const plan = assignPersonTargets(cleanPersons, localeRules);
   // Flatten persons -> {mention: target} glossary map (same shape as buildNameGlossary).
   const glossary = {};
-  for (const p of merged.persons) {
+  for (const p of plan.persons) {
     const tgt = String(p.target || '').trim();
-    if (!tgt || REFUSAL_RE.test(tgt)) continue;
+    if (!tgt) continue;
     for (const m of (p.mentions || [])) { const src = String(m || '').trim(); if (src && !glossary[src]) glossary[src] = tgt; }
   }
   return {
     glossary,
+    personPlan: plan.persons,
+    personFixes: plan.changes,
     terminology: merged.terminology,
     geoReplacements: merged.geoReplacements,
     sourceOfferNames: merged.sourceOfferNames,
@@ -496,7 +593,7 @@ const LOCALE_AUDIT_SCHEMA = {
 // leaving the foreign surname ("Ioana Kowalska"). Neither is visible to the
 // brief-time geoReplacements map, so this pass reads the finished copy and
 // returns point replacements. Returns [] on any failure (never blocks a job).
-async function auditLocaleResidue(translatedTexts, params, localeRules, { protect = [] } = {}) {
+async function auditLocaleResidue(translatedTexts, params, localeRules, { protect = [], persons = [] } = {}) {
   const texts = uniqueFragments(translatedTexts)
     // Only fragments that can carry a proper noun are worth the tokens.
     .filter(t => /\p{Lu}\p{Ll}{2,}/u.test(t))
@@ -504,6 +601,11 @@ async function auditLocaleResidue(translatedTexts, params, localeRules, { protec
   if (!texts.length) return [];
   const cities = (localeRules && localeRules.cityExamples) || [];
   const names = (localeRules && localeRules.nameExamples) || [];
+  // The identities the plan already fixed for this page. Handing them over stops
+  // the audit from inventing a fourth name for a person who already has one —
+  // and from renaming two different people to the same one.
+  const assigned = [...new Set((Array.isArray(persons) ? persons : [])
+    .map(p => String(p && p.target || '').trim()).filter(Boolean))];
   const shards = [];
   let cur = [], curChars = 0;
   for (const t of texts) {
@@ -517,14 +619,15 @@ async function auditLocaleResidue(translatedTexts, params, localeRules, { protec
 `These fragments are the FINISHED ${langDirective(params)} copy of a landing page targeted at ${params.country}. Audit them for locale residue and return point replacements.
 Report:
 - kind "geo": any country, demonym, region or city that is NOT ${params.country} and is presented as where the story/delivery/experts are (e.g. the page says the events happened in another country). Map each to ${params.country} or a real city of it${cities.length ? ' (e.g. ' + JSON.stringify(cities.slice(0, 6)) + ')' : ''}.
-- kind "person": any personal name that is not natural for ${params.country}${names.length ? ' (natural examples: ' + JSON.stringify(names.slice(0, 8)) + ')' : ''}, INCLUDING half-localized names where only the first name or only the surname was adapted. Give the full natural replacement, and use the SAME replacement for every mention of that person.
+- kind "person": any personal name that is not natural for ${params.country}${names.length ? ' (natural examples: ' + JSON.stringify(names.slice(0, 8)) + ')' : ''}, INCLUDING half-localized names where only the first name or only the surname was adapted. Give the full natural replacement, and use the SAME replacement for every mention of that person.${assigned.length ? `
+  This page has already been assigned these identities: ${JSON.stringify(assigned)}. If a stray name refers to one of those people, map it to that exact identity. NEVER map two DIFFERENT people to the same name, and never rename a person who already carries an assigned identity.` : ''}
 Rules: "from" must be the exact substring as written in the fragments. Never touch the product name ${JSON.stringify([params.offerName, ...protect].filter(Boolean))}, brands, company names, or a country deliberately named as a place of manufacture/research institution when it reads as a quality claim (e.g. "Swiss laboratory"). Do not rewrite whole sentences — single words or full names only. Return an empty array if everything is already correct.
 Fragments: ${JSON.stringify(shard)}`;
     try {
       const { obj } = await kie.gptToolJson({
         instructions: PERSONA + ' You audit finished localized copy and emit only the replacement list via the tool.',
         input, toolName: 'locale_audit', description: 'Emit locale residue replacements.',
-        schema: LOCALE_AUDIT_SCHEMA, model: cfg.kie.gptStrongModel || cfg.kie.gptModel,
+        schema: LOCALE_AUDIT_SCHEMA, model: cfg.kie.gptArtifactModel || cfg.kie.gptStrongModel || cfg.kie.gptModel,
         effort: 'medium', retries: 1, timeoutMs: 240000,
       });
       if (obj && Array.isArray(obj.replacements)) return obj.replacements;
@@ -559,7 +662,8 @@ Fragments: ${JSON.stringify(shard)}`;
     out.push({ from, to, kind });
     if (out.length >= 200) break;
   }
-  return out;
+  // Deterministic identity guard on top of the model's judgement.
+  return reconcileAuditReplacements(out, assigned, localeRules).replacements;
 }
 
 async function buildBrief(params, allUnitTexts, imageNames) {
@@ -592,6 +696,8 @@ async function buildBrief(params, allUnitTexts, imageNames) {
       sourceOfferNames: offerNames,
       sourceLanguageGuess: '',
       glossary,
+      personPlan: Array.isArray(artifact.personPlan) ? artifact.personPlan : [],
+      personFixes: Array.isArray(artifact.personFixes) ? artifact.personFixes : [],
       terminology: Array.isArray(artifact.terminology) ? artifact.terminology : [],
       geoReplacements,
       // A partial shard result may omit the old country/city vocabulary from
@@ -617,7 +723,14 @@ async function buildBrief(params, allUnitTexts, imageNames) {
     getGeoReplacements(allUnitTexts || [], localeRules, params).catch(() => [])
   ]);
   const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], sourceOfferNames);
-  return { localeRules, sourceOfferNames, sourceLanguageGuess: '', glossary, terminology: [], geoReplacements, geoArtifactUnavailable: !geoReplacements.length, tone: '', pricingWording: '', formFactor, notes: '', via: 'brief' };
+  return {
+    localeRules, sourceOfferNames, sourceLanguageGuess: '',
+    glossary,
+    personPlan: [], personFixes: [],
+    terminology: [], geoReplacements,
+    geoArtifactUnavailable: !geoReplacements.length,
+    tone: '', pricingWording: '', formFactor, notes: '', via: 'brief',
+  };
 }
 
 // Collect candidate person-name mentions across the source text. We gather ALL
@@ -665,14 +778,22 @@ async function buildNameGlossary(sampleTexts, localeRules, params) {
   const input =
 `These are personal-name mentions scraped from a website (a landing page). Several may refer to the SAME person in different forms/inflections (e.g. "Jan Kowalski", "J. Kowalski", "Kowalski", "panem Janem Kowalskim"; "Dr. Ahmed", "Ahmed"). Group mentions that are the same person, and assign each PERSON exactly ONE localized name as used by real people in ${params.country}.
 Use names typical of ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''} — keep the person's role/sense, you may adapt to local naming customs. Skip mentions that are clearly not a person (companies, legal forms like S.L./Ltd/GmbH, addresses/place names, greetings, product words, and famous historical/public figures that appear only as a quote or reference).
+Never transliterate the foreign name into the target script — pick a name real people in ${params.country} actually have. Two different people must receive two different names.
 Mentions: ${JSON.stringify(mentions)}
 Return strict JSON: {"persons":[{"mentions":["<original mention(s)>"],"target":"<ONE localized ${langDirective(params)} name>"}]}`;
   const { obj } = await kie.orchestrateJson({ instructions: 'You assign localized personal names and output JSON only. Never refuse.', input, effort: 'low' });
-  const list = (obj && Array.isArray(obj.persons)) ? obj.persons : (obj && Array.isArray(obj.names) ? obj.names : []);
+  const raw = (obj && Array.isArray(obj.persons)) ? obj.persons : (obj && Array.isArray(obj.names) ? obj.names : []);
+  const normalized = raw
+    .filter(item => item && typeof item.target === 'string' && item.target.trim() && !REFUSAL_RE.test(item.target))
+    .map(item => ({
+      mentions: Array.isArray(item.mentions) ? item.mentions : (item.source ? [item.source] : []),
+      target: item.target.trim(),
+    }));
+  const list = assignPersonTargets(normalized, localeRules).persons;
   const out = {};
   for (const item of list) {
     const tgt = item && typeof item.target === 'string' ? item.target.trim() : '';
-    if (!tgt || REFUSAL_RE.test(tgt)) continue;
+    if (!tgt) continue;
     // New grouped format: {"mentions":[...], "target":"..."}. Map EVERY mention
     // form to the single target so all inflections/partial forms translate to
     // one consistent name. Fall back to legacy {"source","target"} shape.

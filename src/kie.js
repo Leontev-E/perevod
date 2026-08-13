@@ -157,6 +157,23 @@ async function gptJson(args) {
   return { obj: extractJson(text), text, raw };
 }
 
+// Vision on the Responses endpoint. Image classification used to be Claude-only,
+// so while kie's Claude endpoint was failing EVERY image analysis failed with it
+// (24/24 on the owner's job 2026-08-13) — which also meant the uploaded offer
+// photo never replaced the old product shots. Verified live: the codex endpoint
+// accepts input_image and answers in seconds.
+async function gptVisionJson({ instructions, prompt, imageBase64, mime = 'image/png', model, effort = 'low', retries = 1, timeoutMs = 180000 }) {
+  const input = [{
+    role: 'user',
+    content: [
+      { type: 'input_text', text: prompt },
+      { type: 'input_image', image_url: `data:${mime};base64,${imageBase64}` },
+    ],
+  }];
+  const { text, raw } = await gpt({ instructions, input, effort, retries, timeoutMs, model: model || cfg.kie.gptModel });
+  return { obj: extractJson(text), text, raw };
+}
+
 function extractFunctionCallJson(raw, toolName) {
   const output = raw && (raw.output || raw.outputs);
   if (!Array.isArray(output)) return null;
@@ -468,7 +485,7 @@ function extractJson(text) {
 }
 
 module.exports = {
-  claude, claudeJson, claudeToolJson, claudeLikelyDown, gpt, gptJson, gptToolJson, orchestrateJson, chatCompletion,
+  claude, claudeJson, claudeToolJson, claudeLikelyDown, gpt, gptJson, gptToolJson, gptVisionJson, orchestrateJson, chatCompletion,
   uploadBase64, createImageTask, pollImageTask, grokEditImage, editImageFallback, downloadBuffer,
   extractJson, fetchJson
 };

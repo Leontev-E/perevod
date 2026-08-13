@@ -1,15 +1,14 @@
 'use strict';
 
 const { isRefusal } = require('./refusal');
+const lexicon = require('./formLexicon');
 
 function clean(value) {
   return String(value == null ? '' : value).trim();
 }
 
-const HIGH_CONFIDENCE_FORM_RE = /(capsul|kapsu|капсул|table(?:t|tk)|таблет|suppos|č[ií]pek|свеч|sachet|saszet|саше|powder|proszek|порош|drops?|kropl|капл|spray|спре|syrup|sirop|сироп|patch|plaster|пластыр)/iu;
-
 function hasFormFactorSignal(text) {
-  return HIGH_CONFIDENCE_FORM_RE.test(String(text || ''));
+  return lexicon.hasFormSignal(text);
 }
 
 function enforceFormFactorSignoff(signoff, report) {
@@ -49,31 +48,52 @@ function unique(values) {
   return out;
 }
 
-const FORM_FAMILIES = [
-  ['gel', /\bgel(?:e|es|u|ul|uri|om|a|i)?\b|гель|геля|гелю|гелем|геле|гели|гел\b/iu],
-  ['capsule', /capsul|kapsul|kapsyl|капсул/iu],
-  ['tablet', /tablet|tabletk|comprim|pastill|\bpills?\b|таблет/iu],
-  ['cream', /cream|crem|creme|krem|крем/iu],
-  ['ointment', /ointment|unguent|pomad|masc|mazil|маз[ьи]/iu],
-  ['suppository', /suppos|supoz|cipek|svec|свеч/iu],
-  ['sachet', /sachet|saszet|саше/iu],
-  ['powder', /powder|proszek|pulber|por\b|порош/iu],
-  ['drops', /\bdrops?\b|kropl|picatur|капл/iu],
-  ['spray', /spray|спре/iu],
-  ['syrup', /syrup|sirop|jarabe|сироп/iu],
-  ['patch', /patch|plaster|plasture|пластыр/iu],
-  ['tea', /herbal\s+tea|\btea\b|ceai|чай|сбор/iu],
-];
-
+// Family of a form word, in any language the lexicon covers (see formLexicon.js).
 function formFamily(value) {
-  const text = clean(value).normalize('NFKD').replace(/\p{M}/gu, '');
-  if (!text) return '';
-  const match = FORM_FAMILIES.find(([, re]) => re.test(text));
-  return match ? match[0] : '';
+  return lexicon.familyOf(value);
+}
+
+// The canonical wording for the buyer's requested form in the target language,
+// resolved from the lexicon (no model call). Empty when the language is not in
+// the table — the model's answer then stands on its own, still family-checked.
+function lexiconTargetForm(params) {
+  const family = formFamily(params && params.offerForm);
+  if (!family) return '';
+  return lexicon.targetTermFor(family, params || {});
 }
 
 function requiresFormConsensus(requestedForm) {
   return !formFamily(requestedForm);
+}
+
+// Deterministic evidence about the form factor the SOURCE page advertises,
+// read straight from its own text. It gives the pipeline two things a model
+// call cannot be relied on for: the old form words as written, and — through
+// the lexicon — how that old form reads in the TARGET language, which is the
+// exact wording a translator produces and QA must catch ("maść" -> "малҳам").
+function deriveFormEvidence(texts, params) {
+  const requestedFamily = formFamily(params && params.offerForm);
+  const terms = new Map();
+  const families = new Map();
+  for (const text of Array.isArray(texts) ? texts : []) {
+    for (const hit of lexicon.familiesInText(text)) {
+      if (!hit.family || hit.family === requestedFamily) continue;
+      families.set(hit.family, (families.get(hit.family) || 0) + 1);
+      const key = hit.term.toLocaleLowerCase();
+      if (!terms.has(key)) terms.set(key, hit.term);
+    }
+  }
+  // Only families the page actually leans on; a single stray mention is usually
+  // a competitor aside, not the advertised form.
+  const strong = [...families.entries()].filter(([, count]) => count >= 2).map(([family]) => family);
+  const oldFormTargetVariants = unique(strong
+    .map(family => lexicon.targetTermFor(family, params || {}))
+    .filter(Boolean));
+  return {
+    sourceProductForms: [...terms.values()].slice(0, 25),
+    sourceFamilies: strong,
+    oldFormTargetVariants,
+  };
 }
 
 function comparableForm(value) {
@@ -96,8 +116,14 @@ function isFormArtifactCompatible(raw, requestedForm) {
   }
   const targetFamily = formFamily(target);
   if (targetFamily) return targetFamily === requestedFamily;
+  // The target word belongs to no family we recognize. This used to be accepted
+  // ("no evidence against it"), which is how a model answer of "малҳам"
+  // (Uzbek for ointment) passed as the target for a buyer who asked for
+  // capsules and shipped the whole landing in the wrong form. An unrecognized
+  // word is now only trusted when a variant proves the family, because the
+  // caller has a deterministic lexicon target to fall back to.
   const variantFamilies = unique(source.targetProductFormVariants).map(formFamily).filter(Boolean);
-  return !variantFamilies.length || variantFamilies.every(family => family === requestedFamily);
+  return variantFamilies.length > 0 && variantFamilies.every(family => family === requestedFamily);
 }
 
 function formTargetsAgree(first, second) {
@@ -117,7 +143,13 @@ function normalizeFormArtifact(raw, requestedForm, options = {}) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const compatible = options.consensusConfirmed === true || isFormArtifactCompatible(source, requested);
   const artifactMismatch = source.artifactMismatch === true || !compatible;
-  const targetProductForm = compatible ? clean(source.targetProductForm) : requested;
+  // When the model's target is rejected (or missing), fall back to the lexicon
+  // term for the requested family in the target language, and only then to the
+  // buyer's own wording. The page must never present the SOURCE form factor.
+  const fallbackTarget = clean(options.fallbackTarget)
+    || lexiconTargetForm(options.params || {})
+    || requested;
+  const targetProductForm = compatible ? clean(source.targetProductForm) : fallbackTarget;
   const targetProductFormVariants = unique([
     ...(compatible && Array.isArray(source.targetProductFormVariants) ? source.targetProductFormVariants : []),
     targetProductForm,
@@ -148,7 +180,7 @@ function formFactorDirective(params, brief) {
   const requested = clean(params && params.offerForm);
   if (!requested) return '';
 
-  const artifact = normalizeFormArtifact(brief && brief.formFactor, requested);
+  const artifact = normalizeFormArtifact(brief && brief.formFactor, requested, { params });
   return [
     'REQUIRED PRODUCT FORM FACTOR:',
     `The advertised product must be presented as "${artifact.targetProductForm}"`,
@@ -220,11 +252,16 @@ function safeApplyRepair(original, candidate) {
   return { ok: true, value: after };
 }
 
-function verifyFormFactor(translations, brief, params) {
+function verifyFormFactor(translations, brief, params, { lexiconScan = true } = {}) {
   const requested = clean(params && params.offerForm);
   if (!requested) return { enabled: false, checked: 0, violations: [] };
 
-  const artifact = normalizeFormArtifact(brief && brief.formFactor, requested);
+  const artifact = normalizeFormArtifact(brief && brief.formFactor, requested, { params });
+  // Family of what the buyer actually ordered. Everything else that names a
+  // product form in the finished copy is residue of the old one — this scan is
+  // what catches a form word the model never listed (it only ever reported the
+  // SOURCE-language "maść", never its Uzbek translation "малҳам").
+  const requestedFamily = formFamily(requested) || formFamily(artifact.targetProductForm);
   const targetKeys = new Set(artifact.targetProductFormVariants.map(v => v.toLocaleLowerCase()));
   const checks = unique([
     ...artifact.sourceUsagePhrases,
@@ -253,10 +290,23 @@ function verifyFormFactor(translations, brief, params) {
       matches.push(item.term);
       firstOffset = Math.min(firstOffset, found.index);
     }
+    const hardMatches = matches.length;
+    if (lexiconScan && requestedFamily) {
+      for (const hit of lexicon.foreignFormFamilies(text, requestedFamily)) {
+        if (matches.includes(hit.term)) continue;
+        matches.push(hit.term);
+        firstOffset = Math.min(firstOffset, hit.index >= 0 ? hit.index : 0);
+      }
+    }
     if (matches.length) {
       const start = Math.max(0, firstOffset - 100);
       const excerpt = text.slice(start, Math.min(text.length, firstOffset + 160));
-      violations.push({ id, matches: unique(matches), text: excerpt, offset: firstOffset });
+      // "soft" = found only by the language-wide lexicon, not by a term the
+      // analysis named. Those are worth REPAIRING (a competitor aside gets left
+      // alone by the repair model) but must not, on their own, colour a whole
+      // job "review" — otherwise every landing that mentions a rival cream
+      // would cry wolf.
+      violations.push({ id, matches: unique(matches), text: excerpt, offset: firstOffset, soft: hardMatches === 0 });
     }
     if (targetChecks.some(re => re.test(text))) targetMentions++;
   }
@@ -271,8 +321,11 @@ function verifyFormFactor(translations, brief, params) {
   };
 }
 
+// Raw file bytes (JS, CSS, markup included). The lexicon scan is off here: a
+// class name like `.gel-box` or a JS variable is not page copy, and flagging it
+// would bury the real findings.
 function verifyRawFormFactorFiles(fileTexts, brief, params) {
-  return verifyFormFactor(fileTexts, brief, params);
+  return verifyFormFactor(fileTexts, brief, params, { lexiconScan: false });
 }
 
 async function resolveFormFactorConsistency(allUnits, translations, brief, params, repairFn) {
@@ -340,7 +393,9 @@ async function resolveFormFactorConsistency(allUnits, translations, brief, param
   }
 
   const after = verifyFormFactor(translations, brief, params);
-  const unresolvedItems = after.violations.filter(v => !ignored.has(v.id));
+  const remaining = after.violations.filter(v => !ignored.has(v.id));
+  const unresolvedItems = remaining.filter(v => !v.soft);
+  const softItems = remaining.filter(v => v.soft);
   if (after.targetMissing && !unresolvedItems.length) {
     unresolvedItems.push({
       id: '__target_form_missing__',
@@ -348,7 +403,7 @@ async function resolveFormFactorConsistency(allUnits, translations, brief, param
       text: '',
     });
   }
-  const artifact = normalizeFormArtifact(brief && brief.formFactor, params && params.offerForm);
+  const artifact = normalizeFormArtifact(brief && brief.formFactor, params && params.offerForm, { params });
   return {
     enabled: true,
     requested: artifact.requested,
@@ -365,13 +420,17 @@ async function resolveFormFactorConsistency(allUnits, translations, brief, param
     targetMissing: after.targetMissing,
     unresolved: unresolvedItems.length,
     unresolvedItems,
+    softResidue: softItems.length,
+    softResidueItems: softItems.slice(0, 40),
   };
 }
 
 function mergePostflightFormReport(previous, finalScan, pass = {}) {
   const base = previous && typeof previous === 'object' ? { ...previous } : {};
   if (!finalScan || !finalScan.enabled) return base;
-  const violations = Array.isArray(finalScan.violations) ? [...finalScan.violations] : [];
+  const all = Array.isArray(finalScan.violations) ? [...finalScan.violations] : [];
+  const violations = all.filter(v => !v.soft);
+  const soft = all.filter(v => v.soft);
   if (finalScan.targetMissing && !violations.length) {
     violations.push({
       id: '__target_form_missing__',
@@ -390,15 +449,20 @@ function mergePostflightFormReport(previous, finalScan, pass = {}) {
     targetMentions: finalScan.targetMentions || 0,
     targetMissing: !!finalScan.targetMissing,
     // This scan is deliberately independent of the repair model's "ignored"
-    // decisions. If a lexical match remains in the shipped files, the result is
-    // review-labelled instead of silently green.
+    // decisions. If a named old-form term remains in the shipped files, the
+    // result is review-labelled instead of silently green. Lexicon-only hits
+    // ("soft") are listed for the human but never flip the verdict alone.
     unresolved: violations.length,
     unresolvedItems: violations,
+    softResidue: (base.softResidue || 0) + soft.length,
+    softResidueItems: soft.slice(0, 40),
   };
 }
 
 module.exports = {
   normalizeFormArtifact,
+  deriveFormEvidence,
+  lexiconTargetForm,
   formFamily,
   requiresFormConsensus,
   isFormArtifactCompatible,

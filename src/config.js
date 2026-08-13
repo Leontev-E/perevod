@@ -21,6 +21,19 @@ const config = {
     // Stronger GPT tier for the shorten planner/writer (the "best models"
     // request). gpt-5-5 verified live 2026-08-05; 5.4 is the same family tier.
     gptStrongModel: process.env.KIE_GPT_STRONG_MODEL || 'gpt-5-5',
+    // Whole-site analysis (context artifact, locale audit, form factor). Measured
+    // live on a real 118-fragment landing 2026-08-13: gpt-5-5 at effort "high"
+    // never returns — Cloudflare cuts the request at 300s with HTTP 524, so the
+    // artifact was silently null on EVERY job and the pipeline fell back to the
+    // thin 300-sample brief (no person glossary, no terminology, few geo rules).
+    // gpt-5-6-sol answers the same prompt in ~112s at "high" with MORE coverage
+    // (9 persons / 24 geo rules / 33 terms vs 9 / 6 / 23).
+    gptArtifactModel: process.env.KIE_GPT_ARTIFACT_MODEL || 'gpt-5-6-sol',
+    gptArtifactEffort: process.env.KIE_GPT_ARTIFACT_EFFORT || 'high',
+    // Image classification. Verified live on /codex/v1/responses with
+    // input_image; it replaces the Claude-only vision path that failed 24/24
+    // images while that endpoint was down.
+    gptVisionModel: process.env.KIE_GPT_VISION_MODEL || 'gpt-5-6-sol',
     // Quality tier for the MAIN translation. Claude is the historic quality
     // model, but kie's Claude endpoint has been down since 2026-08-05 (every
     // model, `claude-opus-5` included — re-verified 2026-08-10), which left

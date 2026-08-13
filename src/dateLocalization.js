@@ -397,6 +397,64 @@ function isIntlDateTimeFormat(callee) {
     String(callee.property && (callee.property.name || callee.property.value)) === 'DateTimeFormat';
 }
 
+// Date-only option keys. `toLocaleString` is shared by Date and Number, so the
+// locale of a NUMBER format must not be rewritten by a date pass; the presence
+// of a calendar option (or a date-shaped receiver) is what proves it is a date.
+const DATE_OPTION_KEYS = new Set([
+  'weekday', 'era', 'year', 'month', 'day', 'hour', 'minute', 'second',
+  'dateStyle', 'timeStyle', 'timeZone', 'timeZoneName', 'hour12', 'hourCycle',
+  'fractionalSecondDigits', 'dayPeriod', 'calendar',
+]);
+
+function hasDateOptions(node) {
+  const options = node && Array.isArray(node.arguments) ? node.arguments[1] : null;
+  if (!options || options.type !== 'ObjectExpression') return false;
+  return options.properties.some(prop => {
+    if (!prop || prop.type !== 'Property' || prop.computed) return false;
+    return DATE_OPTION_KEYS.has(String(prop.key.name || prop.key.value || ''));
+  });
+}
+
+const DATE_WORDS = new Set([
+  'date', 'dates', 'day', 'days', 'month', 'year', 'time', 'now', 'dt',
+  'deadline', 'expire', 'expires', 'expiry', 'created', 'updated', 'published',
+  'today', 'tomorrow', 'yesterday', 'timestamp',
+]);
+
+// `deadlineDate`, `order_date`, `d` — identifiers are split on camelCase and
+// separators so a compound name still reads as a date.
+function isDateName(name) {
+  const parts = String(name || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map(part => part.toLowerCase());
+  return parts.some(part => DATE_WORDS.has(part));
+}
+
+// Is the receiver of `.toLocaleString(...)` a Date? `new Date()`, a `Date(...)`
+// call, a date-named variable, or a chain that ends in a Date method.
+function isDateReceiver(callee) {
+  const object = callee && callee.object;
+  if (!object) return false;
+  if (object.type === 'NewExpression' || object.type === 'CallExpression') {
+    const target = object.callee;
+    if (target && target.type === 'Identifier' && target.name === 'Date') return true;
+    if (target && target.type === 'MemberExpression') {
+      const owner = target.object;
+      const method = String(target.property && (target.property.name || target.property.value) || '');
+      if (owner && owner.type === 'Identifier' && owner.name === 'Date') return true;
+      if (/^(?:setDate|setMonth|setFullYear|setHours|setMinutes|setTime|toDate)$/.test(method)) return true;
+    }
+    return false;
+  }
+  if (object.type === 'Identifier') return isDateName(object.name);
+  if (object.type === 'MemberExpression' && object.property && !object.computed) {
+    return isDateName(String(object.property.name || object.property.value || ''));
+  }
+  return false;
+}
+
 function localeArgument(node) {
   if (!node || !Array.isArray(node.arguments) || !node.arguments.length) return null;
   const arg = node.arguments[0];
@@ -487,13 +545,25 @@ function adaptJsDatesUnsafe(code, params = {}) {
         const property = node.callee && node.callee.type === 'MemberExpression'
           ? String(node.callee.property && (node.callee.property.name || node.callee.property.value))
           : '';
-        if (property === 'toLocaleDateString' || isIntlDateTimeFormat(node.callee)) patchLocale(node);
+        if (property === 'toLocaleDateString' || property === 'toLocaleTimeString' || isIntlDateTimeFormat(node.callee)) {
+          patchLocale(node);
+          return;
+        }
+        // `date.toLocaleString("pl-PL", {month:"long"})` is the single most common
+        // way a landing prints a live month name. It used to be skipped entirely,
+        // so an Uzbek page kept announcing the Polish "sierpień" at runtime while
+        // the surrounding copy was translated.
+        if (property === 'toLocaleString' && (hasDateOptions(node) || isDateReceiver(node.callee))) patchLocale(node);
+        // moment.locale("pl") / dayjs.locale("pl") — same runtime leak through a
+        // date library instead of Intl.
+        if (property === 'locale' && node.callee.object && node.callee.object.type === 'Identifier'
+            && /^(?:moment|dayjs|luxon)$/i.test(node.callee.object.name)) patchLocale(node);
       },
       NewExpression(node) {
         if (isIntlDateTimeFormat(node.callee)) patchLocale(node);
       },
     });
-  } else if (/\b(?:toLocaleDateString|Intl\s*\.\s*DateTimeFormat)\s*\(/.test(source)) {
+  } else if (/\b(?:toLocaleDateString|toLocaleTimeString|toLocaleString|Intl\s*\.\s*DateTimeFormat)\s*\(/.test(source)) {
     result.unresolved++;
   }
 
@@ -591,7 +661,7 @@ function adaptInlineScriptDates(content, params = {}) {
 
 function hasDateLocalizationSignal(content) {
   const text = String(content || '');
-  return /\.\s*getMonth\s*\(|\.\s*toLocaleDateString\s*\(|Intl\s*\.\s*DateTimeFormat\s*\(|\b(?:monthNames?|months?|calendarMonths?)\b/i.test(text);
+  return /\.\s*getMonth\s*\(|\.\s*toLocaleDateString\s*\(|\.\s*toLocaleTimeString\s*\(|\.\s*toLocaleString\s*\(|Intl\s*\.\s*DateTimeFormat\s*\(|\b(?:moment|dayjs)\s*\.\s*locale\s*\(|\b(?:monthNames?|months?|calendarMonths?)\b/i.test(text);
 }
 
 function mergeDateLocalizationReport(current, item, relpath) {

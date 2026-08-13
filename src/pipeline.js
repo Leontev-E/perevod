@@ -133,6 +133,15 @@ async function runJob(job) {
     if (!brief.localeRules) brief.localeRules = {};
     if (!brief.localeRules.phonePrefix) brief.localeRules.phonePrefix = dialCode(job.params.country);
     if (brief.sourceLanguageGuess) log(id, 'progress', `Исходный язык (оценка): ${brief.sourceLanguageGuess}`);
+    if (Array.isArray(brief.personPlan) && brief.personPlan.length) {
+      const shown = brief.personPlan.slice(0, 8).map(p => `${(p.mentions || [])[0] || '?'} → ${p.target}`).join(', ');
+      log(id, 'progress', `Имена (закреплено ${brief.personPlan.length}): ${shown}${brief.personPlan.length > 8 ? '…' : ''}`);
+      report.persons = brief.personPlan.map(p => ({ mentions: p.mentions, target: p.target }));
+      if (Array.isArray(brief.personFixes) && brief.personFixes.length) {
+        report.personFixes = brief.personFixes;
+        log(id, 'progress', `Имена: исправлено ${brief.personFixes.length} (транслит/повтор одного имени у разных людей)`);
+      }
+    }
     if (brief.sourceOfferNames && brief.sourceOfferNames.length) log(id, 'progress', `Имя оффера в источнике: ${brief.sourceOfferNames.join(', ')} → ${job.params.offerName}`);
     if (brief.formFactor && brief.formFactor.enabled) {
       const sourceForms = brief.formFactor.sourceProductForms || [];
@@ -194,7 +203,7 @@ async function runJob(job) {
       try {
         const audit = await controller.auditLocaleResidue(
           Object.values(translations), job.params, brief.localeRules || {},
-          { protect: brief.sourceOfferNames || [] }
+          { protect: brief.sourceOfferNames || [], persons: brief.personPlan || [] }
         );
         report.localeAudit = { proposed: audit.length, geo: 0, person: 0, applied: 0 };
         if (audit.length) {
