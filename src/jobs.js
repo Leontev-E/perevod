@@ -144,8 +144,33 @@ function evictExpiredFromDisk() {
   if (removed) console.log(`[perevod] purged ${removed} job dirs older than ${JOBS_TTL_HOURS}h`);
 }
 
+// A job that was mid-flight when the process died can never finish: nothing is
+// left to run it, yet its status keeps it "active" forever — it spins in the UI
+// and is skipped by the disk GC. Startup is the only place that can honestly
+// close it out.
+function failInterruptedJobs() {
+  const root = path.join(cfg.dataDir, 'jobs');
+  let dir;
+  try { dir = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
+  let closed = 0;
+  for (const e of dir) {
+    if (!e.isDirectory()) continue;
+    const file = path.join(root, e.name, 'state.json');
+    let st;
+    try { st = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (!ACTIVE.has(st.status)) continue;
+    st.status = 'error';
+    st.error = 'Задание прервано перезапуском сервиса. Запустите его заново.';
+    st.statusMsg = st.error;
+    st.updatedAt = Date.now();
+    try { fs.writeFileSync(file, JSON.stringify(st, null, 2)); closed++; } catch { /* noop */ }
+  }
+  if (closed) console.log(`[perevod] closed ${closed} job(s) interrupted by a restart`);
+}
+
 // Run once at startup (clean up after a long downtime), then on an interval.
 function startGc() {
+  failInterruptedJobs();
   evictExpiredFromDisk();
   evictFromMemory();
   if (GC_INTERVAL_MS > 0) setInterval(() => { evictExpiredFromDisk(); evictFromMemory(); }, GC_INTERVAL_MS);
@@ -153,4 +178,4 @@ function startGc() {
   // already does the same, so there is no graceful-shutdown regression.
 }
 
-module.exports = { createJob, getJob, emit, setStatus, subscribe, jobDir, persist, listJobs, startHeartbeat, evictFromMemory, evictExpiredFromDisk, startGc };
+module.exports = { createJob, getJob, emit, setStatus, subscribe, jobDir, persist, listJobs, startHeartbeat, evictFromMemory, evictExpiredFromDisk, failInterruptedJobs, startGc };

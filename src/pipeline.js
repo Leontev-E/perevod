@@ -54,6 +54,17 @@ async function runJob(job) {
   try {
     jobsStore.setStatus(id, 'running');
     stopHeartbeat = jobsStore.startHeartbeat(id);
+
+    // Provider preflight. Every localization step here is a model call; with an
+    // empty kie.ai balance they all come back as "the model said nothing" and the
+    // job would spend an hour to hand back the source archive untouched. Costs
+    // no tokens, and an unreachable probe never blocks a paid account.
+    const budget = await kie.checkBudget();
+    if (!budget.ok) throw new Error(budget.message);
+    if (budget.balance != null && budget.balance < 5) {
+      log(id, 'warn', `Баланс kie.ai низкий: ${budget.balance.toFixed(2)}. Перевод может оборваться на середине.`);
+    }
+
     log(id, 'step', 'Распаковка архива…');
     const siteRoot = extractZip(path.join(dir, 'upload.zip'), outDir);
     job.siteRoot = siteRoot;
@@ -163,8 +174,24 @@ async function runJob(job) {
       log(id, 'progress', 'Режим качества: усиленный перевод');
     }
     log(id, 'step', 'Переводим и локализуем тексты под ГЕО…');
-    const { translations, missing } = await textAgent.translateUnits(allUnits, job.params, brief, (ev) => log(id, ev.type, ev.msg));
+    const { translations, missing, halted } = await textAgent.translateUnits(allUnits, job.params, brief, (ev) => log(id, ev.type, ev.msg));
     if (missing.length) log(id, 'warn', `Не переведено фрагментов: ${missing.length} (оставлены как есть)`);
+
+    // The one invariant this tool exists for: the copy must actually be
+    // translated. A few stubborn fragments are normal and get flagged for
+    // review; losing a sixth of the page means the provider failed, and shipping
+    // that as a finished archive is worse than failing loudly.
+    const missRatio = allUnits.length ? missing.length / allUnits.length : 0;
+    if (halted === 'credits' || kie.creditsExhausted()) {
+      throw new Error(kie.creditsInsufficientMessage(null));
+    }
+    if (missRatio > 0.15) {
+      throw new Error(
+        `Перевод не выполнен: ${missing.length} из ${allUnits.length} фрагментов остались на исходном языке — ` +
+        'ИИ-провайдер (kie.ai) не отвечал или отклонял запросы. Архив НЕ собран, чтобы не отдать вам ' +
+        'непереведённый лендинг. Проверьте баланс и статус kie.ai и запустите задание заново.'
+      );
+    }
 
     // deterministic safety net: force the old brand -> new offer name everywhere.
     // Only blind-replace brand-like names that actually RECUR in the source (>=3x),

@@ -12,6 +12,7 @@ const { makeFileProcessor } = require('./extract');
 const { compareStructure } = require('./verify/structure');
 const { renderCheck, compareRenders } = require('./verify/render');
 const shortenAgent = require('./agents/shortenAgent');
+const kie = require('./kie');
 const {
   countWords,
   resolveWordTarget,
@@ -872,6 +873,12 @@ async function runJob(job) {
   try {
     jobsStore.setStatus(id, 'running');
     stopHeartbeat = jobsStore.startHeartbeat(id);
+
+    // Same preflight as the translator: with no credits the planner and writer
+    // return nothing and the "shortened" archive is just the original.
+    const budget = await kie.checkBudget();
+    if (!budget.ok) throw new Error(budget.message);
+
     fs.mkdirSync(backupDir, { recursive: true });
     log(id, 'step', 'Распаковываем архив и фиксируем защищённые файлы…');
     const siteRoot = extractZip(path.join(dir, 'upload.zip'), outDir);

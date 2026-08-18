@@ -10,6 +10,7 @@ const jobsStore = require('./jobs');
 const pipeline = require('./pipeline');
 const shortenPipeline = require('./shortenPipeline');
 const settings = require('./settings');
+const kie = require('./kie');
 const { stripPhpSafe } = require('./extract/mask');
 const { defaultsFor } = require('./util/lang');
 const { parseUploadParams } = require('./uploadParams');
@@ -98,19 +99,41 @@ app.post('/login', (req, res) => {
 app.post('/logout', (req, res) => { res.clearCookie('auth'); res.redirect('/login'); });
 app.get('/logout', (req, res) => { res.clearCookie('auth'); res.redirect('/login'); });
 
+// Account balance for the page banners. Cached briefly so opening pages never
+// turns into a call per request, and a probe failure just hides the banner.
+const balanceCache = { at: 0, value: null };
+async function cachedBalance() {
+  if (!settings.hasKieKey()) return null;
+  if (Date.now() - balanceCache.at < 60000) return balanceCache.value;
+  try { balanceCache.value = await kie.getBalance({ timeoutMs: 8000 }); }
+  catch { balanceCache.value = null; }
+  balanceCache.at = Date.now();
+  return balanceCache.value;
+}
+
 // ---- settings (kie.ai API key) ----
-app.get('/settings', requireAuth, (req, res) => {
-  res.send(ui.settingsPage({ masked: settings.maskedKieKey(), saved: req.query.saved, nokey: req.query.nokey }));
+app.get('/settings', requireAuth, async (req, res) => {
+  let balances = [];
+  try { balances = await kie.getBalances({ timeoutMs: 10000 }); } catch { balances = []; }
+  res.send(ui.settingsPage({
+    masked: settings.maskedKieKey(), saved: req.query.saved, nokey: req.query.nokey,
+    balances,
+  }));
 });
 app.post('/settings', requireAuth, (req, res) => {
-  const key = (req.body.kieKey || '').trim();
-  if (key) settings.set({ kieKey: key });   // blank submit keeps the current key
+  // One key per line (or comma separated): the pool fails over when the first
+  // account runs out of credits.
+  const raw = String(req.body.kieKey || '').trim();
+  if (raw) {
+    settings.setKieKeys(raw.split(/[\s,]+/));
+    balanceCache.at = 0;
+  }
   res.redirect('/settings?saved=1');
 });
 
 // ---- pages ----
-app.get('/', requireAuth, (req, res) => res.send(ui.uploadPage({ hasKey: settings.hasKieKey() })));
-app.get('/shorten', requireAuth, (req, res) => res.send(ui.shortenPage({ hasKey: settings.hasKieKey() })));
+app.get('/', requireAuth, async (req, res) => res.send(ui.uploadPage({ hasKey: settings.hasKieKey(), balance: await cachedBalance() })));
+app.get('/shorten', requireAuth, async (req, res) => res.send(ui.shortenPage({ hasKey: settings.hasKieKey(), balance: await cachedBalance() })));
 
 const uploadFields = upload.fields([{ name: 'archive', maxCount: 1 }, { name: 'offerPhotos', maxCount: 8 }]);
 app.post('/upload', requireAuth, uploadFields, (req, res) => {

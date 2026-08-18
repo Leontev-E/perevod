@@ -347,14 +347,24 @@ async function translateUnits(units, params, brief, onProgress) {
   const limit = pLimit(cfg.claudeConcurrency);
   const repTx = {}; // rep.gid -> translation
   let done = 0;
+  // When the provider itself is out (no credits), every remaining batch is a
+  // guaranteed miss. Grinding through the rest cost this job an HOUR before it
+  // handed back an untranslated archive, so the first hard "no" stops the pass.
+  let halted = '';
   await Promise.all(batches.map((batch) => limit(async () => {
+    done++;
+    if (halted) return;
+    if (kie.creditsExhausted()) { halted = 'credits'; return; }
     let res = {};
     try { res = await translateChunk(batch, params, brief, 0); }
-    catch (e) { if (onProgress) onProgress({ type: 'warn', msg: `батч ошибка: ${e.message}` }); }
+    catch (e) {
+      if (e && e.credits) halted = 'credits';
+      if (onProgress) onProgress({ type: 'warn', msg: `батч ошибка: ${e.message}` });
+    }
     Object.assign(repTx, res);
-    done++;
     if (onProgress) onProgress({ type: 'progress', msg: `перевод текста: батч ${done}/${batches.length}` });
   })));
+  if (halted && onProgress) onProgress({ type: 'warn', msg: 'Перевод остановлен: ИИ-провайдер отклоняет запросы.' });
   // Fan out: every unit sharing a source string gets the SAME translation.
   const translations = {};
   for (const e of byText.values()) {
@@ -363,7 +373,7 @@ async function translateUnits(units, params, brief, onProgress) {
   }
   if (onProgress && repUnits.length < units.length) onProgress({ type: 'progress', msg: `TM: уникальных строк ${repUnits.length} из ${units.length}` });
   const missing = units.filter(u => translations[u.gid] == null).map(u => u.gid);
-  return { translations, missing, batches: batches.length };
+  return { translations, missing, batches: batches.length, halted };
 }
 
 async function retranslateFlagged(units, params, brief, reason) {

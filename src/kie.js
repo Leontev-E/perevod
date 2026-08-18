@@ -9,8 +9,55 @@ const settings = require('./settings');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// kie reports application-level failures INSIDE a 200 response body
+// ({code, msg, data}), so an HTTP-only check sees a perfectly good response.
+// That is how a job can "succeed" with nothing done: on 2026-08-17 the account
+// ran out of credits, every call returned 200 + {"code":402,...}, each agent
+// read it as "the model answered nothing", and a 5198-fragment landing shipped
+// completely untranslated with a green-ish sign-off. Provider state is tracked
+// here so callers can stop instead of grinding through hundreds of doomed calls.
+const PROVIDER = { creditsAt: 0, creditsMsg: '', rateAt: 0 };
+const CREDITS_WINDOW_MS = 10 * 60 * 1000;
+
+function creditsExhausted() {
+  return PROVIDER.creditsAt > 0 && Date.now() - PROVIDER.creditsAt < CREDITS_WINDOW_MS;
+}
+function creditsMessage() { return PROVIDER.creditsMsg; }
+
+function providerBodyError(json, url) {
+  const code = json && typeof json.code === 'number' ? json.code : 0;
+  if (!code || code < 400) return null;
+  const msg = String((json && json.msg) || '').trim();
+  const err = new Error(`kie ${code} :: ${msg.slice(0, 200)} (${url})`);
+  err.providerCode = code;
+  err.providerMsg = msg;
+  if (code === 402) { err.credits = true; PROVIDER.creditsAt = Date.now(); PROVIDER.creditsMsg = msg; }
+  else if (code === 429) { err.rateLimited = true; PROVIDER.rateAt = Date.now(); }
+  return err;
+}
+
+function keyOf(opts) {
+  const auth = String((opts && opts.headers && (opts.headers.Authorization || opts.headers.authorization)) || '');
+  return auth.replace(/^Bearer\s+/i, '').trim();
+}
+
+// Park the key this request used and re-sign it with the next usable one.
+// Returns false when nothing else can pay.
+function switchKey(opts) {
+  const used = keyOf(opts);
+  markKeyExhausted(used);
+  if (!opts || !opts.headers) return false;
+  const next = activeKey();
+  if (!next || next === used) return false;
+  opts.headers = { ...opts.headers, Authorization: `Bearer ${next}` };
+  return true;
+}
+
 async function fetchJson(url, opts = {}, { retries = 3, timeoutMs = 120000, totalTimeoutMs = timeoutMs } = {}) {
   let lastErr;
+  // Switching to another account is not a retry of a flaky call — it is the same
+  // call, paid for by someone else — so it must not eat the retry budget.
+  let keySwitchesLeft = Math.max(0, settings.getKieKeys().length - 1);
   const budgetMs = Math.max(1, Number(totalTimeoutMs) || Number(timeoutMs) || 120000);
   const deadline = Date.now() + budgetMs;
   const pause = async (ms) => {
@@ -39,15 +86,33 @@ async function fetchJson(url, opts = {}, { retries = 3, timeoutMs = 120000, tota
         err.status = res.status; err.body = json;
         throw err;
       }
-      // Application-level error carried in a 200 body (kie: {code:500,msg:"Server exception"})
-      if (json && typeof json.code === 'number' && json.code >= 500 && attempt < retries) {
-        await pause(900 * (attempt + 1));
-        continue;
+      // Application-level error carried in a 200 body (kie: {code:500,"Server
+      // exception"} / {code:402,"Credits insufficient"} / {code:429,"call
+      // frequency too high"}). Anything >= 400 here is a FAILED call and must
+      // never be handed back as a payload.
+      const bodyErr = providerBodyError(json, url);
+      if (bodyErr) {
+        if (bodyErr.credits && keySwitchesLeft > 0 && switchKey(opts)) { keySwitchesLeft--; attempt--; continue; }
+        const transient = bodyErr.providerCode >= 500 || bodyErr.rateLimited;
+        if (transient && attempt < retries) {
+          await pause((bodyErr.rateLimited ? 2500 : 900) * (attempt + 1));
+          continue;
+        }
+        throw bodyErr;
       }
+      markKeyOk(keyOf(opts));
+      PROVIDER.creditsAt = 0;
+      PROVIDER.creditsMsg = '';
       return json;
     } catch (e) {
       clearTimeout(t);
       lastErr = e;
+      // Retrying an empty wallet only wastes the job's time — unless another key
+      // can pay for it.
+      if (e && e.credits) {
+        if (keySwitchesLeft > 0 && switchKey(opts)) { keySwitchesLeft--; attempt--; continue; }
+        throw e;
+      }
       if (attempt < retries && Date.now() < deadline) { await pause(800 * (attempt + 1)); continue; }
       throw lastErr;
     }
@@ -55,9 +120,31 @@ async function fetchJson(url, opts = {}, { retries = 3, timeoutMs = 120000, tota
   throw lastErr || new Error(`request deadline exceeded after ${budgetMs}ms: ${url}`);
 }
 
+// ---- key pool ----------------------------------------------------------------
+// A single exhausted account used to take the whole service down with it. Keys
+// are tried in order; one that answers "no credits" is parked for a while and
+// the next one takes over mid-request.
+const KEY_EXHAUSTED = new Map(); // key -> timestamp
+const KEY_RECHECK_MS = 30 * 60 * 1000;
+
+function keyIsUsable(key) {
+  const at = KEY_EXHAUSTED.get(key) || 0;
+  return !at || Date.now() - at > KEY_RECHECK_MS;
+}
+function activeKey() {
+  const keys = settings.getKieKeys();
+  return keys.find(keyIsUsable) || keys[0] || '';
+}
+function markKeyExhausted(key) { if (key) KEY_EXHAUSTED.set(key, Date.now()); }
+function markKeyOk(key) { if (key) KEY_EXHAUSTED.delete(key); }
+function allKeysExhausted() {
+  const keys = settings.getKieKeys();
+  return keys.length > 0 && !keys.some(keyIsUsable);
+}
+
 function authHeaders(extra = {}) {
   return {
-    Authorization: `Bearer ${settings.getKieKey()}`,
+    Authorization: `Bearer ${activeKey()}`,
     'Content-Type': 'application/json',
     ...extra
   };
@@ -252,13 +339,19 @@ async function gptToolJson({
 const chatUnsupported = new Set();
 async function chatCompletion(model, messages, { maxTokens = 8000, temperature = 0.2 } = {}) {
   if (chatUnsupported.has(model)) throw new Error('chat ' + model + ': unsupported on this account');
-  const json = await fetchJson('https://api.kie.ai/api/v1/chat/completions', {
-    method: 'POST', headers: authHeaders(),
-    body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature })
-  }, { retries: 1, timeoutMs: 180000 });
-  if (json && typeof json.code === 'number' && json.code >= 400) {
-    if (json.code === 404 || /not supported/i.test(String(json.msg || ''))) chatUnsupported.add(model);
-    throw new Error('chat ' + model + ': ' + (json.msg || json.code));
+  let json;
+  try {
+    json = await fetchJson('https://api.kie.ai/api/v1/chat/completions', {
+      method: 'POST', headers: authHeaders(),
+      body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature })
+    }, { retries: 1, timeoutMs: 180000 });
+  } catch (e) {
+    // A permanent "this model is not on your account" answer is worth
+    // remembering; fetchJson now surfaces it as a thrown provider error.
+    if (e && (e.providerCode === 404 || /not supported/i.test(String((e && e.providerMsg) || e.message || '')))) {
+      chatUnsupported.add(model);
+    }
+    throw e;
   }
   const c = json && json.choices && json.choices[0] && json.choices[0].message;
   return (c && (c.content || '')) || '';
@@ -317,6 +410,69 @@ async function orchestrateJson({ instructions, input, effort = 'medium' }) {
     if (obj && typeof obj === 'object') return { obj, via: 'claude-min' };
   } catch { /* noop */ }
   return { obj: null, via: 'none' };
+}
+
+// ---- Account budget -----------------------------------------------------------
+// Costs nothing and needs no model: {"code":200,"msg":"success","data":-284.27}.
+// A negative balance is the difference between "the AI is having a bad day" and
+// "nothing will work until someone tops up", and only this call can tell them
+// apart BEFORE an hour of work is wasted.
+async function getBalance({ timeoutMs = 20000, key } = {}) {
+  const headers = key
+    ? { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }
+    : authHeaders();
+  const json = await fetchJson('https://api.kie.ai/api/v1/chat/credit', {
+    method: 'GET', headers,
+  }, { retries: 1, timeoutMs });
+  const raw = json && (typeof json.data === 'number' ? json.data
+    : (json.data && typeof json.data.credit === 'number' ? json.data.credit : null));
+  return typeof raw === 'number' ? raw : null;
+}
+
+// Balance of every stored key, for the settings screen.
+async function getBalances({ timeoutMs = 15000 } = {}) {
+  const keys = settings.getKieKeys();
+  return Promise.all(keys.map(async key => {
+    try { return { masked: settings.mask(key), balance: await getBalance({ timeoutMs, key }) }; }
+    catch (e) {
+      if (e && e.credits) return { masked: settings.mask(key), balance: 0 };
+      return { masked: settings.mask(key), balance: null, error: true };
+    }
+  }));
+}
+
+// Preflight for a job: a job may start if ANY stored key can pay. Unknown
+// balance is NOT treated as a blocker (a probe hiccup must not stop a paid
+// account from working).
+async function checkBudget() {
+  const keys = settings.getKieKeys();
+  if (!keys.length) return { ok: true, balance: null, unknown: true };
+  let best = null;
+  let sawUnknown = false;
+  for (const key of keys) {
+    let balance = null;
+    try { balance = await getBalance({ key }); }
+    catch (e) {
+      if (e && e.credits) { markKeyExhausted(key); continue; }
+      sawUnknown = true;
+      continue;
+    }
+    if (balance == null) { sawUnknown = true; continue; }
+    if (balance > 0) return { ok: true, balance };
+    markKeyExhausted(key);
+    if (best == null || balance > best) best = balance;
+  }
+  if (sawUnknown) return { ok: true, balance: null, unknown: true };
+  return { ok: false, balance: best, message: creditsInsufficientMessage(best) };
+}
+
+function creditsInsufficientMessage(balance) {
+  const shown = typeof balance === 'number' ? ` Баланс: ${balance.toFixed(2)}.` : '';
+  const keys = settings.getKieKeys().length;
+  const plural = keys > 1 ? ` Проверены все ключи (${keys}).` : '';
+  return `На kie.ai закончились кредиты — ИИ-переводчик не может выполнить ни одного запроса.${shown}${plural} ` +
+    'Пополните баланс на kie.ai (или добавьте второй ключ в «Настройках») и запустите задание заново: ' +
+    'без этого архив вернётся непереведённым.';
 }
 
 // ---- File upload (base64) -----------------------------------------------------
@@ -486,6 +642,8 @@ function extractJson(text) {
 
 module.exports = {
   claude, claudeJson, claudeToolJson, claudeLikelyDown, gpt, gptJson, gptToolJson, gptVisionJson, orchestrateJson, chatCompletion,
+  creditsExhausted, creditsMessage, creditsInsufficientMessage, getBalance, getBalances, checkBudget,
+  activeKey, allKeysExhausted,
   uploadBase64, createImageTask, pollImageTask, grokEditImage, editImageFallback, downloadBuffer,
   extractJson, fetchJson
 };

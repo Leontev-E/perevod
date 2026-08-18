@@ -151,9 +151,14 @@ function optionList(selected) {
 
 function uploadPage(opts) {
   const noKey = opts && opts.hasKey === false;
+  // An empty balance is indistinguishable from "the translator is broken" once a
+  // job has already run, so it is said up front, before anything is uploaded.
+  const broke = opts && typeof opts.balance === 'number' && opts.balance <= 0;
   const banner = noKey
     ? `<div class="alert" style="margin-bottom:18px">Ключ kie.ai не задан — без него перевод не запустится. <a href="/settings"><b>Указать ключ →</b></a></div>`
-    : '';
+    : (broke
+      ? `<div class="alert" style="margin-bottom:18px">На kie.ai закончились кредиты (баланс <b>${opts.balance.toFixed(2)}</b>) — перевод не выполнится. <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener"><b>Пополнить →</b></a></div>`
+      : '');
   return layout('Новый перевод', `${banner}<div class="card">
 <div class="tag" style="margin-bottom:18px">Новый перевод</div>
 <form method="post" action="/upload" enctype="multipart/form-data" id="f">
@@ -233,9 +238,12 @@ if(fkt)fkt.addEventListener('change',function(){fkw.style.display=fkt.checked?'b
 
 function shortenPage(opts) {
   const noKey = opts && opts.hasKey === false;
+  const broke = opts && typeof opts.balance === 'number' && opts.balance <= 0;
   const banner = noKey
     ? `<div class="alert" style="margin-bottom:18px">Ключ kie.ai не задан — без него интеллектуальное сокращение не запустится. <a href="/settings"><b>Указать ключ →</b></a></div>`
-    : '';
+    : (broke
+      ? `<div class="alert" style="margin-bottom:18px">На kie.ai закончились кредиты (баланс <b>${opts.balance.toFixed(2)}</b>) — сокращение не выполнится. <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener"><b>Пополнить →</b></a></div>`
+      : '');
   return layout('Новое сокращение', `${banner}<div class="card">
 <div class="tag" style="margin-bottom:18px">Умное сокращение текста</div>
 <h2>Сделать лендинг короче — не слабее</h2>
@@ -354,14 +362,25 @@ function settingsPage(o) {
   const cur = o.masked
     ? `<div class="note" style="margin:0 0 14px">Сейчас установлен: <b>${esc(o.masked)}</b> — введите новый, чтобы заменить. Пустое поле = оставить как есть.</div>`
     : `<div class="note" style="margin:0 0 14px">Ключ ещё не задан.</div>`;
+  const rows = Array.isArray(o.balances) ? o.balances : [];
+  const anyFunded = rows.some(r => typeof r.balance === 'number' && r.balance > 0);
+  const bal = rows.length
+    ? `<div style="margin:0 0 14px">${rows.map(r => `<div class="kv"><span>${esc(r.masked)}</span><b>${
+      typeof r.balance === 'number' ? r.balance.toFixed(2) : '—'
+    }</b></div>`).join('')}</div>${anyFunded ? '' :
+      `<div class="alert" style="margin:0 0 14px">Кредитов нет ни на одном ключе — перевод работать не будет. <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener">Пополнить</a>.</div>`}`
+    : '';
   return layout('Настройки', `${msg}<div class="card lift" style="max-width:660px">
   <div class="tag" style="margin-bottom:16px">Доступ</div>
   <h2>Ключ kie.ai</h2>
   <div class="note" style="margin:0 0 18px">Ключ хранится на сервере и переживает обновления. Получить или пополнить: <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener">kie.ai</a> → API Keys.</div>
+  ${bal}
   ${cur}
   <form method="post" action="/settings">
-    <div class="field"><label>Новый ключ</label>
-      <input type="text" name="kieKey" placeholder="вставьте ключ" autocomplete="off" spellcheck="false" ${o.masked ? '' : 'autofocus'}></div>
+    <div class="field"><label>Ключи kie.ai (по одному в строке)</label>
+      <textarea name="kieKey" rows="3" placeholder="вставьте ключ" autocomplete="off" spellcheck="false" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" ${o.masked ? '' : 'autofocus'}></textarea>
+      <div class="muted" style="margin-top:6px">Можно указать несколько: пока на первом есть кредиты, работает он; когда кончатся — задания автоматически уйдут на следующий. Пустое поле = оставить как есть.</div>
+    </div>
     <button class="btn big" type="submit">Сохранить</button>
   </form>
 </div>`);
