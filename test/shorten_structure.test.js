@@ -108,7 +108,7 @@ test('a wrapped bullet is removed together with its wrapper', () => {
   const second = proc.units.find(u => /Второй/.test(u.text));
   const applied = proc.apply({ [second.id]: '' }, { pruneEmpty: true });
   assert.equal(applied.pruned.li, 1);
-  assert.equal(applied.pruned.span, 1);
+  assert.equal(applied.pruned.span, 1, 'the wrapper leaves as part of the bullet');
   assert.ok(!/<li>\s*<span[^>]*>\s*<\/span>\s*<\/li>/.test(applied.content));
   assert.equal(compareStructure(page, applied.content, 'html', { allowRemoved: applied.pruned }).ok, true);
 });
@@ -157,4 +157,34 @@ test('an audit that never ran is not reported as an audit that found problems', 
     render: { verdict: 'ok' },
   });
   assert.equal(clean.verdict, 'ok');
+});
+
+test('formatting elements the parser re-creates do not fail the gate', () => {
+  // Unclosed <b> makes the HTML parser reconstruct the formatting element in
+  // every following block, so the number of <b> in the document cannot be
+  // accounted for by counting the ones we removed. Structural tags still must.
+  const page = `<!doctype html><html><body>
+    <p><b>Первый абзац с жирным началом текста</p>
+    <p>Второй абзац который мы уберём целиком отсюда</p>
+    <p>Третий абзац остаётся на своём месте</p>
+  </body></html>`;
+  const proc = makeFileProcessor('index.html', page);
+  const gone = proc.units.filter(u => /уберём/.test(u.text));
+  assert.ok(gone.length);
+  const map = {};
+  for (const u of gone) map[u.id] = '';
+  const applied = proc.apply(map, { pruneEmpty: true });
+  const cmp = compareStructure(page, applied.content, 'html', { allowRemoved: applied.pruned });
+  assert.equal(cmp.ok, true, JSON.stringify(cmp.tagDiffs));
+});
+
+test('a bare inline wrapper is left alone', () => {
+  const page = `<!doctype html><html><body><div class="box"><span>Текст который уберём</span></div></body></html>`;
+  const proc = makeFileProcessor('index.html', page);
+  const unit = proc.units.find(u => /уберём/.test(u.text));
+  const applied = proc.apply({ [unit.id]: '' }, { pruneEmpty: true });
+  // Nothing is removed: an empty inline element is invisible, and deleting it
+  // would only make the structural accounting unreliable.
+  assert.deepEqual(applied.pruned, {});
+  assert.match(applied.content, /<span><\/span>/);
 });

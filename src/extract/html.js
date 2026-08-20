@@ -221,11 +221,20 @@ function extractHtml(source) {
         if (row) rowCandidates.add(row);
         continue;
       }
+      // Climb THROUGH inline wrappers without deleting them: an empty <span> is
+      // invisible anyway, and removing one on its own confuses the structural
+      // gate, because the HTML parser re-creates formatting elements across
+      // block boundaries. When a real container above it goes, the wrapper goes
+      // with it as part of the subtree.
       let element = node.parentNode;
+      let guard = 0;
+      while (element && element.tagName && TRANSPARENT.has(element.tagName)
+             && !hasVisibleContent(element) && guard++ < 6) {
+        element = element.parentNode;
+      }
       let hops = 0;
       while (element && element.tagName && hops++ < 8
-             && (PRUNABLE.has(element.tagName) || TRANSPARENT.has(element.tagName))
-             && !hasVisibleContent(element)) {
+             && PRUNABLE.has(element.tagName) && !hasVisibleContent(element)) {
         if (element.tagName === 'li') {
           const list = element.parentNode;
           if (list && (list.tagName === 'ul' || list.tagName === 'ol')) listCandidates.add(list);

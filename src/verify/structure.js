@@ -51,6 +51,15 @@ function multisetDiff(a, b) {
 // (e.g. the shortener dropped 3 emptied <li> and one <tr> with its cells). Only
 // removals are ever allowed, only for the listed tags, and only in the exact
 // counts reported by the pass that made them — anything else is still drift.
+// Inline formatting elements cannot be accounted for exactly: the HTML parser
+// re-creates <b>/<font>/<span> across block boundaries (the adoption-agency
+// rules), so removing one block legitimately changes how many exist elsewhere.
+// For those tags a permitted removal is "no more than reported"; every
+// structural tag still has to match the reported count exactly.
+const FORMATTING_TAGS = new Set([
+  'b', 'i', 'em', 'strong', 'span', 'font', 'small', 'u', 'mark', 'ins', 'del', 'br', 'nobr', 'big',
+]);
+
 function compareStructure(original, translated, type, options = {}) {
   const allowRemoved = {};
   for (const [tag, count] of Object.entries((options && options.allowRemoved) || {})) {
@@ -64,7 +73,9 @@ function compareStructure(original, translated, type, options = {}) {
   for (const k of keys) {
     const x = sa.tags[k] || 0, y = sb.tags[k] || 0;
     if (x === y) continue;
-    if (allowRemoved[k] && x - y === allowRemoved[k]) continue;
+    if (allowRemoved[k]) {
+      if (FORMATTING_TAGS.has(k) ? (x - y > 0 && x - y <= allowRemoved[k]) : x - y === allowRemoved[k]) continue;
+    }
     tagDiffs.push({ tag: k, before: x, after: y });
   }
   const attrDiff = multisetDiff(sa.attrs, sb.attrs);
