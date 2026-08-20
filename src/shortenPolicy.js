@@ -51,6 +51,34 @@ const NO_OMIT_SCOPE_RE = new RegExp(
 function scopeIsStructuralCritical(unit) {
   return NO_OMIT_SCOPE_RE.test(String(unit.scope || ''));
 }
+
+// A table is a grid: the meaning of a cell lives in its position, not in the
+// sentence. Emptying one cell leaves the row still standing with a number and
+// no label — which is exactly what a results table looked like after the
+// 2026-08-20 run ("Tendinit, Bursit" gone, "97,0" kept). Cells may be rewritten
+// shorter; dropping content is a decision about the whole ROW, made structurally.
+const GRID_CTX_RE = /^(?:td|th)(?:\[|$)/i;
+const GRID_SCOPE_RE = /(?:^|>)(?:table|thead|tbody|tfoot|tr)(?:[.#>[]|$)/i;
+function isGridUnit(unit) {
+  const u = unit || {};
+  return GRID_CTX_RE.test(String(u.ctx || '')) || GRID_SCOPE_RE.test(String(u.scope || ''));
+}
+
+// Human-readable structural role handed to the editor model. Without it the
+// model sees a bare sentence and cannot tell a table cell from a paragraph.
+function structuralRole(unit) {
+  const u = unit || {};
+  const ctx = String(u.ctx || '').toLowerCase();
+  const tag = (ctx.match(/^([a-z0-9-]+)/i) || [])[1] || '';
+  if (isGridUnit(u)) return 'table-cell';
+  if (tag === 'li') return 'list-item';
+  if (/^h[1-6]$/.test(tag)) return 'heading';
+  if (tag === 'blockquote' || /quote|testimonial/i.test(String(u.scope || ''))) return 'quote';
+  if (tag === 'figcaption' || /caption/i.test(String(u.scope || ''))) return 'caption';
+  if (u.kind === 'attr') return 'attribute';
+  if (u.kind === 'js' || u.kind === 'json') return 'script-string';
+  return 'paragraph';
+}
 const PRICE_ONLY_RE = /^\s*(?:от\s+|from\s+)?(?:[$€£¥₽₴₸₺₾₹₫₦₱]\s*)?\d[\d\s.,]*(?:\s*(?:[$€£¥₽₴₸₺₾₹₫₦₱]|USD|EUR|RUB|UAH|KZT|UZS|TRY|PLN|RON|BGN|GEL|AMD|AZN|MDL|KGS|TJS|сом|сум|руб(?:\.|лей)?))?\s*$/iu;
 const DISCOUNT_WORD = String.raw`(?:скидк\p{L}*|discount\p{L}*|descuento\p{L}*|desconto\p{L}*|rabatt\p{L}*|sconto\p{L}*|rabat\p{L}*|reducere\p{L}*|indirim\p{L}*|chegirma\p{L}*|жеңілдік\p{L}*|знижк\p{L}*)`;
 const DISCOUNT_RE = new RegExp(`(?:${DISCOUNT_WORD}.{0,24}\\d[\\d.,]*\\s?%|\\d[\\d.,]*\\s?%.{0,24}${DISCOUNT_WORD})`, 'iu');
@@ -125,6 +153,15 @@ function classifyUnit(unit) {
   }
   if (scopeIsStructuralCritical(unit)) {
     return { action: 'rewrite', countInBudget: true, allowOmit: false, reason: 'structural-critical' };
+  }
+  if (u.kind === 'text' && isGridUnit(u)) {
+    return {
+      action: 'rewrite',
+      countInBudget: true,
+      allowOmit: false,
+      reason: 'table-cell',
+      words: countWords(text),
+    };
   }
 
   if (u.kind === 'js' || u.kind === 'json') {
@@ -377,6 +414,8 @@ function applyValidatedRewrites(units, rewriteItems) {
 }
 
 module.exports = {
+  isGridUnit,
+  structuralRole,
   countWords,
   resolveWordTarget,
   classifyUnit,

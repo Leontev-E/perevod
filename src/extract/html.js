@@ -143,10 +143,122 @@ function extractHtml(source) {
 
   walk(doc, null, 0, []);
 
-  function applyAndSerialize(translationMap) {
+  // Elements that carry copy and are meaningless once their text is gone. A
+  // shortener that empties a <li> or a table row leaves an empty bullet or a
+  // row of numbers with no labels — text deleted, markup kept.
+  const PRUNABLE = new Set(['p', 'li', 'blockquote', 'figcaption', 'dd', 'dt']);
+  // Copy is usually wrapped: <li><span>text</span></li>. Without stepping
+  // through the wrapper the bullet survives as an empty <span> and the page
+  // still shows a blank line. Only wrappers WE emptied are touched, so a
+  // text-free icon <span> is never at risk.
+  const TRANSPARENT = new Set(['span', 'b', 'strong', 'em', 'i', 'small', 'u', 'font', 'mark', 'ins', 'del']);
+  // Anything here means the element still shows something, so it stays.
+  const CONTENT_TAGS = new Set([
+    'img', 'picture', 'source', 'svg', 'video', 'audio', 'iframe', 'canvas',
+    'object', 'embed', 'input', 'button', 'select', 'textarea', 'form', 'hr',
+  ]);
+  const BLANK_RE = /^[\s ​]*$/;
+
+  function childrenOf(node) {
+    return node.content ? node.content.childNodes : (node.childNodes || []);
+  }
+
+  function hasVisibleContent(node) {
+    for (const child of childrenOf(node)) {
+      const name = child.tagName || child.nodeName;
+      if (name === '#text') {
+        if (!BLANK_RE.test(child.value || '')) return true;
+        continue;
+      }
+      if (name === '#comment' || name === '#documentType') continue;
+      if (CONTENT_TAGS.has(name)) return true;
+      if (hasVisibleContent(child)) return true;
+    }
+    return false;
+  }
+
+  function countSubtree(node, into) {
+    if (node.tagName) into[node.tagName] = (into[node.tagName] || 0) + 1;
+    for (const child of childrenOf(node)) countSubtree(child, into);
+  }
+
+  function detach(node, into) {
+    const parent = node.parentNode;
+    if (!parent) return null;
+    const siblings = parent.content ? parent.content.childNodes : parent.childNodes;
+    const index = siblings.indexOf(node);
+    if (index < 0) return null;
+    siblings.splice(index, 1);
+    countSubtree(node, into);
+    return parent;
+  }
+
+  function ancestorTag(node, tag, stopAt) {
+    let current = node && node.parentNode;
+    let hops = 0;
+    while (current && hops++ < 12) {
+      const name = current.tagName;
+      if (name === tag) return current;
+      if (stopAt && stopAt.has(name)) return null;
+      current = current.parentNode;
+    }
+    return null;
+  }
+
+  // Remove only what WE emptied: a cell that was already blank in the source is
+  // part of the author's layout and must survive untouched.
+  function pruneEmptied(emptiedNodes) {
+    const removed = {};
+    const rowCandidates = new Set();
+    const listCandidates = new Set();
+
+    const GRID_STOP = new Set(['table']);
+    for (const node of emptiedNodes) {
+      const cell = ancestorTag(node, 'td', GRID_STOP) || ancestorTag(node, 'th', GRID_STOP);
+      if (cell) {
+        // A single cell is never dropped — that would shift every other row.
+        const row = ancestorTag(cell, 'tr');
+        if (row) rowCandidates.add(row);
+        continue;
+      }
+      let element = node.parentNode;
+      let hops = 0;
+      while (element && element.tagName && hops++ < 8
+             && (PRUNABLE.has(element.tagName) || TRANSPARENT.has(element.tagName))
+             && !hasVisibleContent(element)) {
+        if (element.tagName === 'li') {
+          const list = element.parentNode;
+          if (list && (list.tagName === 'ul' || list.tagName === 'ol')) listCandidates.add(list);
+        }
+        element = detach(element, removed);
+      }
+    }
+
+    const tableCandidates = new Set();
+    for (const row of rowCandidates) {
+      if (hasVisibleContent(row)) continue;
+      const table = ancestorTag(row, 'table');
+      const parent = detach(row, removed);
+      if (table) tableCandidates.add(table);
+      else if (parent && (parent.tagName === 'tbody' || parent.tagName === 'thead')) tableCandidates.add(parent);
+    }
+    for (const list of listCandidates) {
+      if (list.parentNode && !hasVisibleContent(list)) detach(list, removed);
+    }
+    for (const table of tableCandidates) {
+      if (table.parentNode && !hasVisibleContent(table)) detach(table, removed);
+    }
+    return removed;
+  }
+
+  function applyAndSerialize(translationMap, options = {}) {
     const failures = [];
+    const emptied = [];
     for (const [id, node] of textNodes) {
-      if (translationMap[id] != null) node.value = translationMap[id];
+      if (translationMap[id] == null) continue;
+      const before = node.value;
+      node.value = translationMap[id];
+      if (!BLANK_RE.test(before || '') && BLANK_RE.test(node.value || '')) emptied.push(node);
     }
     for (const [id, attr] of attrRefs) {
       if (translationMap[id] != null) attr.value = translationMap[id];
@@ -161,8 +273,9 @@ function extractHtml(source) {
       if (res.ok) sc.textNode.value = res.code;
       else failures.push(...sc.idMap.keys()); // JS rebuild failed -> keep original script
     }
+    const pruned = (options.pruneEmpty && emptied.length) ? pruneEmptied(emptied) : {};
     const html = parse5.serialize(doc);
-    return { html, scriptFailures: failures };
+    return { html, scriptFailures: failures, pruned };
   }
 
   return { units, isFragment, applyAndSerialize };

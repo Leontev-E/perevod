@@ -7,6 +7,7 @@ const {
   classifyUnit,
   validateRewrite,
   applyValidatedRewrites,
+  structuralRole,
 } = require('../shortenPolicy');
 
 const PRIORITIES = new Set(['high', 'medium', 'low']);
@@ -111,6 +112,10 @@ function cleanUnit(unit) {
   return {
     id: String(unit.gid || unit.id || ''),
     sectionId: String(unit.sectionId || ''),
+    // What this fragment IS on the page. Without it the editor sees a bare
+    // sentence: it cannot tell a results-table cell from a paragraph, so it
+    // "shortened" a table by deleting the labels and leaving the numbers.
+    role: structuralRole(unit),
     words: Number.isFinite(unit.words) ? unit.words : countWords(unit.text),
     canOmit: classification.action === 'rewrite'
       && classification.allowOmit === true
@@ -176,6 +181,8 @@ The requested whole-site main-copy target is ${Number(o.requestedTarget) || 0} w
 Buyer preservation note (quoted JSON string):
 ${json(String(o.mustPreserve || '(none)'))}
 
+Units carry a "role" (table-cell, list-item, heading, quote, caption, paragraph). Tables and lists are structures: plan them row-by-row or item-by-item, never as loose sentences.
+
 Return one JSON object matching the supplied schema. minimumSafeWords is the smallest honest total that can preserve the offer's meaning and persuasive sequence; do not inflate it. sectionPlans must contain every sectionId exactly once. requiredUnitIds are fragments carrying indispensable meaning. omitCandidates may contain only genuinely redundant fragments. Preserve every source fact and qualification; never invent evidence.
 
 Required JSON keys include corePromise, readerAction, minimumSafeWords and sectionPlans.
@@ -204,6 +211,8 @@ ${hardTarget}
 Buyer preservation note (quoted JSON string):
 ${json(String(o.mustPreserve || '(none)'))}
 ${o.auditNotes ? `Independent-audit repair notes (quoted JSON string):\n${json(String(o.auditNotes))}` : ''}
+
+Each unit carries a "role" describing what it is on the page: table-cell, list-item, heading, quote, caption, paragraph, attribute or script-string. A table is a grid — a cell's meaning comes from its row and column, so a cell may only be shortened, never emptied and never merged into a neighbouring cell; if a whole row is redundant, omit every cell of that row together or leave the row alone. A list-item is either shortened or omitted whole, never left blank.
 
 Return every supplied unit exactly once as {id, action, text}. action is rewrite, keep, or omit. For keep, copy the source text byte-for-byte. For omit, text must be empty and the fragment must be pure repetition with no unique fact. A unit with canOmit=false must NEVER use omit; shorten it with rewrite or preserve it with keep. Units marked critical=true carry the opening message — keep their meaning and identity (a headline stays a headline, a byline stays a byline); never leave an empty slot at the top of the page. Otherwise rewrite concisely in the source language and voice.
 
@@ -419,7 +428,7 @@ async function opusThenFallback({ system, prompt, schema, toolName, maxTokens, i
       toolName,
       description: 'Emit the complete validated JSON result.',
       schema,
-      model: cfg.kie.gptStrongModel || cfg.kie.gptModel,
+      model: cfg.kie.gptArtifactModel || cfg.kie.gptStrongModel || cfg.kie.gptModel,
       effort,
       // Retry transient kie failures (429/5xx): a single-shot call silently
       // kills an entire batch. Verified 2026-08-05: blocks 3/4 failed with
@@ -490,6 +499,37 @@ async function rewriteBatchWithRetry(units, brief, options, depth = 0) {
   };
 }
 
+// A planner that skipped a section used to invalidate the WHOLE plan, so the job
+// ran with no editorial guidance at all and was stamped "needs review" no matter
+// how good the result was. A missing section is filled with a conservative
+// default instead: keep the plan, lose only the model's opinion about that one
+// section.
+function fillMissingSectionPlans(normalized, units) {
+  if (!normalized || !normalized.plan) return normalized;
+  const sectionIds = [...new Set((units || []).map(u => String(u.sectionId || '')).filter(Boolean))];
+  const have = new Set(normalized.plan.sectionPlans.map(plan => plan.sectionId));
+  const missing = sectionIds.filter(id => !have.has(id));
+  if (!missing.length) return normalized;
+  const wordsBySection = new Map();
+  for (const unit of units || []) {
+    const id = String(unit.sectionId || '');
+    const words = Number.isFinite(unit.words) ? unit.words : countWords(unit.text);
+    wordsBySection.set(id, (wordsBySection.get(id) || 0) + words);
+  }
+  for (const id of missing) {
+    normalized.plan.sectionPlans.push({
+      sectionId: id,
+      role: 'section not classified by the planner',
+      priority: 'medium',
+      minimumWords: Math.max(1, Math.round((wordsBySection.get(id) || 0) * 0.15)),
+      requiredUnitIds: [],
+      omitCandidates: [],
+    });
+  }
+  const errors = (normalized.errors || []).filter(error => error !== 'incomplete-section-plan');
+  return { ...normalized, errors, complete: errors.length === 0, synthesizedSections: missing.length };
+}
+
 async function planSite(units, options) {
   const prompt = buildPlanPrompt(units, options);
   const result = await opusThenFallback({
@@ -505,7 +545,7 @@ async function planSite(units, options) {
     timeoutMs: 300000,
     isComplete: obj => normalizePlan(obj, units).complete,
   });
-  return { ...normalizePlan(result.obj, units), via: result.via };
+  return { ...fillMissingSectionPlans(normalizePlan(result.obj, units), units), via: result.via };
 }
 
 // Reasoning effort for the writer legs. Rewriting to a word budget is a

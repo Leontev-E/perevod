@@ -44,9 +44,9 @@ function makeFileProcessor(relpath, content) {
     return {
       type,
       units: ex.units,
-      apply(map) {
-        const { html, scriptFailures } = ex.applyAndSerialize(map);
-        return { content: html, failures: scriptFailures };
+      apply(map, options) {
+        const { html, scriptFailures, pruned } = ex.applyAndSerialize(map, options);
+        return { content: html, failures: scriptFailures, pruned };
       }
     };
   }
@@ -65,9 +65,9 @@ function makeFileProcessor(relpath, content) {
     return {
       type,
       units: ex.units,
-      apply(map) {
-        const { html, scriptFailures } = ex.applyAndSerialize(map);
-        return { content: prologue + masked.restore(html) + epilogue, failures: scriptFailures };
+      apply(map, options) {
+        const { html, scriptFailures, pruned } = ex.applyAndSerialize(map, options);
+        return { content: prologue + masked.restore(html) + epilogue, failures: scriptFailures, pruned };
       }
     };
   }

@@ -722,7 +722,10 @@ function applyFileCandidate(pf, translations, backupDir, round) {
   let applied;
   try {
     processor = makeFileProcessor(pf.relpath, pf.originalText);
-    applied = processor.apply(local);
+    // Removing a fragment must remove the shell it lived in. Otherwise the page
+    // keeps an empty bullet, an empty paragraph, or a table row of numbers whose
+    // labels were deleted.
+    applied = processor.apply(local, { pruneEmpty: true });
   } catch (error) {
     rec.rolledBack = true;
     rec.error = `apply: ${error.message}`;
@@ -734,8 +737,14 @@ function applyFileCandidate(pf, translations, backupDir, round) {
     return { ok: false, rec };
   }
 
+  const pruned = (applied && applied.pruned && typeof applied.pruned === 'object') ? applied.pruned : {};
+  const prunedTotal = Object.values(pruned).reduce((sum, n) => sum + (Number(n) || 0), 0);
+  if (prunedTotal) rec.prunedElements = pruned;
+
   if (pf.type === 'html' || pf.type === 'php') {
-    const structure = compareStructure(pf.originalText, applied.content, pf.type);
+    // The gate stays absolute for everything except the removals this pass made
+    // on purpose, in exactly the counts it reports.
+    const structure = compareStructure(pf.originalText, applied.content, pf.type, { allowRemoved: pruned });
     rec.structureOk = structure.ok;
     if (!structure.ok) {
       rec.rolledBack = true;
@@ -917,7 +926,7 @@ async function runJob(job) {
     let budgetResult = allocateSectionBudgets(sections, target.effectiveTarget);
 
     if (preliminary.requestedTarget < sourceWords) {
-      log(id, 'step', 'Opus изучает весь лендинг и строит смысловой план сокращения…');
+      log(id, 'step', 'Изучаем весь лендинг и строим смысловой план сокращения…');
       const planned = await buildWholeSitePlan(units, job.params, preliminary.requestedTarget, id);
       if (planned.plan) plan = planned.plan;
       report.stages.planner = planned.complete === true;
@@ -935,7 +944,7 @@ async function runJob(job) {
       }
       budgetResult = allocateSectionBudgets(sections, target.effectiveTarget);
 
-      log(id, 'step', 'Opus сокращает смысловые блоки; каждый ответ проходит детерминированную проверку…');
+      log(id, 'step', 'Сокращаем смысловые блоки; каждая правка проходит детерминированную проверку…');
       const written = await runWriter(
         units,
         sections,
@@ -1072,7 +1081,7 @@ async function runJob(job) {
 
     let candidateUnits = candidateUnitsFromMap(units, translations);
     if (preliminary.requestedTarget < sourceWords) {
-      log(id, 'step', 'GPT‑5.5 независимо сравнивает сокращённый текст с оригиналом…');
+      log(id, 'step', 'Независимо сравниваем сокращённый текст с оригиналом…');
       let audited = await runIndependentAudit(units, candidateUnits, plan, job.params, id);
       audit = audited.audit;
       report.stages.auditor = audited.complete;
@@ -1088,16 +1097,23 @@ async function runJob(job) {
         const repairUnits = units
           .filter(unit => affectedSections.has(unit.sectionId))
           .map(unit => {
-            const text = Object.prototype.hasOwnProperty.call(translations, unit.gid)
+            const current = Object.prototype.hasOwnProperty.call(translations, unit.gid)
               ? translations[unit.gid]
               : unit.text;
-            return { ...unit, text, words: countWords(text) };
+            // A fragment the writer deleted used to be filtered out of the
+            // repair pass entirely — so when the auditor said "you cut the
+            // results table, put it back", the repair could not even see those
+            // units. Dropped fragments come back in with their SOURCE text, so
+            // the editor can restore or re-shorten them.
+            const dropped = !String(current || '').trim() && Boolean(String(unit.text || '').trim());
+            const text = dropped ? unit.text : current;
+            return { ...unit, text, words: countWords(text), wasDropped: dropped };
           })
           .filter(unit => String(unit.text || '').trim());
         const repairSections = sections.filter(section => affectedSections.has(section.sectionId));
         if (repairUnits.length) {
           const beforeRepairWords = countCandidateWords(units, translations);
-          log(id, 'step', `Аудитор нашёл ${audit.issues.length} смысловых замечаний. Opus исправляет только затронутые блоки…`);
+          log(id, 'step', `Проверка нашла ${audit.issues.length} смысловых замечаний — правим только затронутые блоки…`);
           // Budget the repair against what these sections are ALLOWED to hold
           // now, not their original share: `budgetResult.budgets` was computed
           // for the full site before any tightening, so reusing it handed the
@@ -1215,7 +1231,7 @@ async function runJob(job) {
             report.convergence.targetMet = true;
             report.convergence.stopReason = 'target-met-after-audit-repair';
           }
-          log(id, 'step', 'GPT‑5.5 повторно проверяет исправленные смысловые блоки…');
+          log(id, 'step', 'Повторно проверяем исправленные смысловые блоки…');
           audited = await runIndependentAudit(units, candidateUnits, plan, job.params, id);
           audit = audited.audit;
           report.stages.auditor = audited.complete;
@@ -1223,7 +1239,57 @@ async function runJob(job) {
       }
     }
 
+    // Cutting past the floor is as wrong as missing the ceiling: a -40% request
+    // that lands at -55% has thrown away a sixth of the page the buyer wanted
+    // kept (measured 2026-08-20: 1959 words against a 2496-2760 range). Whole
+    // fragments that were dropped are put back verbatim — never invented — from
+    // the largest down, until the copy is inside the requested range again.
+    if (preliminary.requestedTarget < sourceWords && Number(target.lower) > 0) {
+      let current = countCandidateWords(units, translations);
+      if (current < target.lower) {
+        const dropped = units
+          .filter(unit => Object.prototype.hasOwnProperty.call(translations, unit.gid))
+          .filter(unit => !String(translations[unit.gid] || '').trim() && String(unit.text || '').trim())
+          .map(unit => ({ unit, words: countWords(unit.text) }))
+          .sort((a, b) => b.words - a.words);
+        const restore = [];
+        for (const item of dropped) {
+          if (current >= target.lower) break;
+          if (current + item.words > target.upper) continue;
+          restore.push(item.unit);
+          current += item.words;
+        }
+        if (restore.length) {
+          const trial = { ...translations };
+          for (const unit of restore) trial[unit.gid] = unit.text;
+          const files = uniqueStrings(restore.map(unit => unit.relpath));
+          const accepted = applyCandidates(scan.perFile, trial, backupDir, id, report, 'undershoot-restore', files);
+          let putBack = 0;
+          for (const unit of restore) {
+            if (!accepted.has(unit.relpath)) continue;
+            translations[unit.gid] = unit.text;
+            putBack++;
+          }
+          if (putBack) {
+            candidateUnits = candidateUnitsFromMap(units, translations);
+            log(id, 'progress',
+              `Сокращено сильнее заказанного — вернули ${putBack} фрагм. в исходном виде: ${countCandidateWords(units, translations)} слов (диапазон ${target.lower}–${target.upper}).`);
+          }
+        }
+      }
+    }
+
     const finalWords = countCandidateWords(units, translations);
+    if (preliminary.requestedTarget < sourceWords && Number(target.lower) > 0 && finalWords < target.lower) {
+      report.convergence = {
+        ...(report.convergence || {}),
+        targetMet: false,
+        stopReason: 'below-target-range',
+        finalWords,
+      };
+      log(id, 'warn',
+        `Итог ${finalWords} слов — ниже запрошенного диапазона ${target.lower}–${target.upper}: вернуть больше текста нечем, проверьте результат.`);
+    }
     const removedWords = Math.max(0, sourceWords - finalWords);
     const reductionPercent = sourceWords ? Math.round(removedWords * 1000 / sourceWords) / 10 : 0;
     log(id, 'progress', `Итог основного текста: ${sourceWords} → ${finalWords} слов (−${reductionPercent}%).`);

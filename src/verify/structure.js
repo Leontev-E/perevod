@@ -47,16 +47,31 @@ function multisetDiff(a, b) {
 }
 
 // Returns { ok, tagDiffs:[...], attrDiff:{removed,added} }
-function compareStructure(original, translated, type) {
+// `options.allowRemoved` is an exact, per-tag budget of DELIBERATE removals
+// (e.g. the shortener dropped 3 emptied <li> and one <tr> with its cells). Only
+// removals are ever allowed, only for the listed tags, and only in the exact
+// counts reported by the pass that made them — anything else is still drift.
+function compareStructure(original, translated, type, options = {}) {
+  const allowRemoved = {};
+  for (const [tag, count] of Object.entries((options && options.allowRemoved) || {})) {
+    const n = Number(count);
+    if (Number.isFinite(n) && n > 0) allowRemoved[tag] = n;
+  }
   const sa = signature(toDoc(original, type));
   const sb = signature(toDoc(translated, type));
   const tagDiffs = [];
   const keys = new Set([...Object.keys(sa.tags), ...Object.keys(sb.tags)]);
   for (const k of keys) {
     const x = sa.tags[k] || 0, y = sb.tags[k] || 0;
-    if (x !== y) tagDiffs.push({ tag: k, before: x, after: y });
+    if (x === y) continue;
+    if (allowRemoved[k] && x - y === allowRemoved[k]) continue;
+    tagDiffs.push({ tag: k, before: x, after: y });
   }
   const attrDiff = multisetDiff(sa.attrs, sb.attrs);
+  // Attributes that vanished together with a permitted element are expected.
+  if (Object.keys(allowRemoved).length) {
+    attrDiff.removed = attrDiff.removed.filter(entry => !allowRemoved[String(entry).split('|')[0]]);
+  }
   // A dropped <!doctype> throws the browser into quirks mode (breaks layout/forms).
   const doctypeLost = /<!doctype/i.test(original) && !/<!doctype/i.test(translated);
   if (doctypeLost) tagDiffs.push({ tag: '!doctype', before: 1, after: 0 });
