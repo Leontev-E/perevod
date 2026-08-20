@@ -267,12 +267,16 @@ function evaluateSignoff(input) {
     if (stages[stage] !== true) reasons.push(`stage-${stage}-incomplete`);
   }
   if (Array.isArray(v.validationFailures) && v.validationFailures.length) reasons.push('unsafe-rewrites');
-  if (!v.audit
+  // An audit that never came back is already reported as
+  // `stage-auditor-incomplete`; calling it "found problems" on top of that told
+  // the buyer to hunt for issues the report does not list.
+  const auditRan = stages.auditor === true;
+  if (auditRan && (!v.audit
       || v.audit.verdict !== 'ok'
       || v.audit.coverageOk !== true
       || v.audit.coreMessagePreserved !== true
       || v.audit.persuasionPreserved !== true
-      || v.audit.factualFidelity !== true) reasons.push('audit-review');
+      || v.audit.factualFidelity !== true)) reasons.push('audit-review');
   if (!v.render || v.render.verdict !== 'ok') reasons.push('render-review');
   if (v.target && Number(v.finalWords) > Number(v.target.upper)) reasons.push('over-target');
 
@@ -280,7 +284,7 @@ function evaluateSignoff(input) {
   const reasonLabels = {
     'stage-planner-incomplete': 'смысловой план получен не полностью',
     'stage-writer-incomplete': 'редактор не завершил все безопасные правки',
-    'stage-auditor-incomplete': 'независимый аудит получен не полностью',
+    'stage-auditor-incomplete': 'независимая проверка смысла не завершилась — сверьте текст сами',
     'unsafe-rewrites': 'часть предложенных правок отклонена защитой',
     'audit-review': 'аудит обнаружил смысловые замечания',
     'render-review': 'проверка сайта в браузере не пройдена',

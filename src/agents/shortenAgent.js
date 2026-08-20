@@ -532,13 +532,18 @@ function fillMissingSectionPlans(normalized, units) {
 
 async function planSite(units, options) {
   const prompt = buildPlanPrompt(units, options);
+  // Reasoning effort is what decides whether a long prompt comes back at all:
+  // measured on kie, the same call is ~2x slower at "high", and a planner that
+  // times out leaves the job with no plan whatsoever. Big landings get the
+  // faster tier — the planner's job is classification, not deep reasoning.
+  const planEffort = prompt.length > 40000 ? 'medium' : 'high';
   const result = await opusThenFallback({
     system: 'Act as a rigorous lead direct-response editor and structural planner. Never rewrite code or markup.',
     prompt,
     schema: buildPlanSchema(units),
     toolName: 'emit_shortening_plan',
     maxTokens: 8000,
-    effort: 'high',
+    effort: planEffort,
     // The planner reads the WHOLE site in one prompt (up to ~150k chars), so it
     // needs far longer than a writer batch. Measured 2026-08-05: it returned at
     // ~150s and the shared 150s cap cut it off -> "неполный бриф".
@@ -587,8 +592,14 @@ async function auditSite(sourceUnits, candidateUnits, brief, options) {
       toolName: 'emit_shortening_audit',
       description: 'Emit the complete independent shortening audit in Russian.',
       schema: AUDIT_SCHEMA,
-      effort: 'high',
+      // Same lesson as the planner: the audit prompt carries the whole source
+      // AND the whole candidate, and gpt-5-5 at "high" never returns on input
+      // that size — the audit came back empty and the job was stamped "review"
+      // for a review that never happened.
+      model: cfg.kie.gptArtifactModel || cfg.kie.gptStrongModel || cfg.kie.gptModel,
+      effort: prompt.length > 40000 ? 'medium' : 'high',
       retries: 1,
+      timeoutMs: 300000,
     });
     if (!result || result.via !== 'tool') {
       return {

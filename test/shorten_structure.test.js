@@ -126,3 +126,35 @@ test('an icon span with no copy of its own is never touched', () => {
   assert.equal((applied.content.match(/<i class="icon">/g) || []).length, 1);
   assert.match(applied.content, /Пункт который остаётся на месте/);
 });
+
+test('an audit that never ran is not reported as an audit that found problems', () => {
+  const { evaluateSignoff } = require('../src/shortenPolicy');
+  const failed = evaluateSignoff({
+    stages: { planner: true, writer: true, auditor: false },
+    validationFailures: [],
+    audit: { verdict: 'review', coverageOk: false, issues: [] },
+    render: { verdict: 'ok' },
+  });
+  assert.ok(failed.reasons.includes('stage-auditor-incomplete'));
+  assert.ok(!failed.reasons.includes('audit-review'), 'a missing audit is not a negative audit');
+  assert.match(failed.message, /не завершилась/);
+
+  const flagged = evaluateSignoff({
+    stages: { planner: true, writer: true, auditor: true },
+    validationFailures: [],
+    audit: { verdict: 'review', coverageOk: false, issues: [{ severity: 'major' }] },
+    render: { verdict: 'ok' },
+  });
+  assert.ok(flagged.reasons.includes('audit-review'), 'a real audit verdict still counts');
+
+  const clean = evaluateSignoff({
+    stages: { planner: true, writer: true, auditor: true },
+    validationFailures: [],
+    audit: {
+      verdict: 'ok', coverageOk: true, coreMessagePreserved: true,
+      persuasionPreserved: true, factualFidelity: true, issues: [],
+    },
+    render: { verdict: 'ok' },
+  });
+  assert.equal(clean.verdict, 'ok');
+});
