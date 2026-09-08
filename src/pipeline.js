@@ -952,7 +952,7 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     if ((dims.width && dims.width < 64) && (dims.height && dims.height < 64)) { skipped++; return; }
 
     let analysis;
-    try { analysis = await imageAgent.analyzeImage(buf, mime, params); analyzed++; }
+    try { analysis = await imageAgent.analyzeImage(buf, mime, params, brief); analyzed++; }
     catch (e) {
       log(id, 'warn', `Анализ ${primary.relpath}: ${e.message}`);
       markUnverified(primary.relpath, 'vision analysis failed');
@@ -972,6 +972,10 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
       || reviewSet.has(relPosix)
       || reviewSet.has(path.basename(relPosix));
     const needsComposite = hasOfferPhoto && (analysis.category === 'lifestyle' || isReviewImg);
+    // A picture of the OLD condition (a knee diagram, someone clutching their
+    // back) contradicts the whole page after a vertical change, and the
+    // classifier used to file it under "leave" — so it shipped untouched.
+    const redrawForTopic = imageAgent.shouldRedrawForTopic(analysis, params, brief);
     const synthesizeFormPackage = shouldSynthesizeFormPackage(
       hasOfferPhoto,
       params,
@@ -1015,7 +1019,7 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     // target, so preserve product photos when the buyer supplied no reference.
     // When a new form factor IS requested, synthesize a physically compatible
     // package below instead of merely relabelling the old jar/blister/box.
-    if (!hasOfferPhoto && !synthesizeFormPackage
+    if (!hasOfferPhoto && !synthesizeFormPackage && !redrawForTopic
         && (analysis.category === 'product_hero' || analysis.category === 'lifestyle')) {
       left++; rec.kind = 'left-no-offer-photo';
       markUnverified(primary.relpath, 'old product package remains because no offer photo was supplied');
@@ -1028,15 +1032,17 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     // product shots without an offer photo, labelled diagrams): EDIT in place so
     // the real photo stays alive — never flat-replace. Badges/decor/logos/person-
     // only (no words, no brand) are left untouched.
-    if (!(hasWords || analysis.brandOnImage || synthesizeFormPackage)) {
+    if (!(hasWords || analysis.brandOnImage || synthesizeFormPackage || redrawForTopic)) {
       left++; rec.kind = 'left'; report.images.push(rec); return;
     }
 
     // DESIGN BANNERS (header/footer/hero/banner/cover): AI regeneration flattens
     // their gradients/3D/design, so PRESERVE the original rather than "translate"
     // it. Product shots and review photos are handled by replace/composite above.
+    // A design banner is normally preserved (AI regeneration flattens it), but
+    // when the banner itself depicts the old topic, keeping it is worse.
     if (isDesignBanner(relPosix, dims) && analysis.category !== 'product_hero'
-        && !isReviewImg && !synthesizeFormPackage) {
+        && !isReviewImg && !synthesizeFormPackage && !redrawForTopic) {
       left++; rec.kind = 'left-design-banner';
       if (hasFormFactorSignal((analysis.textItems || []).join(' '))) {
         markUnverified(primary.relpath, 'design banner with product-form wording was preserved');
@@ -1056,9 +1062,11 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
       const willComposite = needsComposite && !!offerRefUrl;
       const what = willComposite
         ? 'живое/отзыв: подставляем новый оффер в сцену'
-        : (synthesizeFormPackage
-          ? 'перестраиваем физическую упаковку под новый форм-фактор'
-          : (analysis.brandOnImage ? 'текст+бренд' : 'перевод текста'));
+        : (redrawForTopic
+          ? `перерисовываем под новую вертикаль (${analysis.subject || 'старая тема на картинке'})`
+          : (synthesizeFormPackage
+            ? 'перестраиваем физическую упаковку под новый форм-фактор'
+            : (analysis.brandOnImage ? 'текст+бренд' : 'перевод текста')));
       log(id, 'image', `Картинка ${primary.relpath} (${analysis.category}): ${what}…`);
       const res = await imageAgent.editImage(
         buf,
@@ -1067,7 +1075,7 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
         analysis,
         params,
         brief,
-        { offerRefUrl, isReviewImg, synthesizeFormPackage },
+        { offerRefUrl, isReviewImg, synthesizeFormPackage, redrawForTopic },
       );
       report.credits += res.credits || 0;
       if (res.unchanged) {
@@ -1081,7 +1089,7 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
       }
       await writeGroup(grp, primary, res.buffer, res.dims);
       rec.changed = true;
-      rec.kind = synthesizeFormPackage ? 'form-package-synthesized' : 'edited';
+      rec.kind = redrawForTopic ? 'topic-redrawn' : (synthesizeFormPackage ? 'form-package-synthesized' : 'edited');
       rec.via = res.via;
       rec.preview = `/preview/${id}/${primary.relpath}`;
       rec.original = `/original/${id}/${primary.relpath}`;

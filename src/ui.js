@@ -365,6 +365,10 @@ function adaptPage(opts) {
 
   ${verticalSection('ad', 'язык страницы при этом не меняется')}
   ${formFactorField('ad')}
+  <div class="field">
+    <label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="adaptImages" checked style="width:auto;height:18px"> Адаптировать картинки под новый оффер</label>
+    <span class="hint">Картинки, которые показывают старую тему (больной сустав, схема органа, «до/после»), перерисовываются под новую — с той же композицией, цветами и размером. Текст на баннерах переписывается, упаковка перестраивается под новый форм-фактор. Иконки, логотипы и платёжные значки не трогаем. Работает на ключе kie.ai; без него тексты всё равно адаптируются.</span>
+  </div>
 
   <div class="alert ok" style="margin:18px 0">
     <b>Что меняем:</b> проблему и симптомы, механизм действия, преимущества, слова эксперта, отзывы, заголовки, подписи к картинкам, упаковку и способ применения.<br>
@@ -430,6 +434,11 @@ if(r.report&&r.report.render&&r.report.render.verdict){var rv=r.report.render;if
 if(IS_ADAPT&&r.report){var ar=r.report;var at=ar.totals||{};
 h+='<div style="margin-top:18px"><b>Что изменилось</b><div class="kv"><span>Изменено фрагментов</span><b>'+(at.changed||0)+' из '+(at.units||0)+'</b></div><div class="kv"><span>Файлов обработано</span><b>'+(at.textFiles||0)+'</b></div><div class="kv"><span>Откатов (защита вёрстки)</span><b>'+(at.filesRolledBack||0)+'</b></div><div class="kv"><span>Картинки</span><b>не тронуты ('+(at.imagesTotal||0)+')</b></div></div>';
 if(ar.detected){h+='<div style="margin-top:18px"><b>Определено по странице</b><div class="kv"><span>Язык</span><b>'+esc(ar.detected.language||'—')+'</b></div>'+(ar.detected.offerNames&&ar.detected.offerNames.length?'<div class="kv"><span>Оффер</span><b>'+esc(ar.detected.offerNames.join(', '))+'</b></div>':'')+'</div>';}
+if(ar.vertical&&ar.vertical.renamedOffer&&ar.vertical.renamedOffer.hits){h+='<div class="kv"><span>Оффер переименован</span><b>'+esc((ar.vertical.renamedOffer.from||[]).join(', '))+' → '+esc(ar.vertical.renamedOffer.to)+'</b></div>';}
+if(ar.imagesSummary){var im=ar.imagesSummary;h+='<div style="margin-top:18px"><b>Картинки</b><div class="kv"><span>Перерисовано / изменено</span><b>'+(im.edited||0)+' из '+(im.total||0)+'</b></div><div class="kv"><span>Оставлено как есть</span><b>'+(im.left||0)+'</b></div></div>';}
+else if(ar.imagesEnabled===false){h+='<div class="note" style="margin-top:12px">Картинки не адаптировались.</div>';}
+var chg=(ar.images||[]).filter(function(i){return i.changed;});
+if(chg.length){h+='<div style="margin-top:18px"><b>Картинки: до / после</b>';chg.forEach(function(i){h+='<div class="imgcmp"><figure><img src="'+i.original+'"><figcaption>до'+(i.subject?' · '+esc(i.subject):'')+'</figcaption></figure><figure><img src="'+i.preview+'"><figcaption>после'+(i.kind==='topic-redrawn'?' · новая вертикаль':(i.kind==='form-package'?' · новый форм-фактор':''))+'</figcaption></figure></div>';});h+='</div>';}
 }else if(IS_SHORTEN&&r.report){var sr=r.report;h+='<div style="margin-top:18px"><b>Основной текст</b><div class="kv"><span>Было</span><b>'+(sr.sourceWords||0)+' слов</b></div><div class="kv"><span>Стало</span><b>'+(sr.finalWords||0)+' слов</b></div><div class="kv"><span>Сокращение</span><b>−'+(sr.reductionPercent||0)+'%</b></div><div class="kv"><span>Рабочая цель</span><b>≈'+(sr.effectiveTarget||0)+' слов</b></div></div>';
 if(sr.safetyAdjusted){h+='<div class="alert" style="margin-top:12px">Запрошенный объём был ниже безопасного минимума: редактор сохранил больше текста, чтобы не потерять смысл и аргументацию.</div>';}
 if(sr.audit){var qa=sr.audit;h+='<div style="margin-top:18px"><b>Независимый смысловой аудит</b><div class="kv"><span>Смысл и факты</span><b>'+(qa.coverageOk&&qa.factualFidelity?'сохранены':'нужна проверка')+'</b></div><div class="kv"><span>Сила аргументации</span><b>'+(qa.persuasionPreserved?'сохранена':'нужна проверка')+'</b></div><div class="kv"><span>Замечаний</span><b>'+((qa.issues&&qa.issues.length)||0)+'</b></div></div>';if(qa.summary){h+='<div class="note">'+esc(russianAuditSummary(qa.summary,qa))+'</div>';}}

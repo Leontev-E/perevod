@@ -39,5 +39,8 @@ test('valid vision JSON is normalized without inventing fields', () => {
     textItems: ['60 capsules'],
     brandOnImage: false,
     note: 'label',
+    // Asked for only when the page changes vertical; absent means "no".
+    oldTopicImage: false,
+    subject: '',
   });
 });

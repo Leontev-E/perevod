@@ -5,7 +5,7 @@
 const sharp = require('sharp');
 const { langDirective } = require('../util/lang');
 const { formFactorDirective } = require('../formfactor');
-const { verticalDirective } = require('../vertical');
+const { verticalDirective, verticalEnabled } = require('../vertical');
 const { buildPackageSynthesisInstruction } = require('../imageFormPolicy');
 const { normalizeImageAnalysis } = require('../imageAnalysis');
 const cfg = require('../config');
@@ -28,11 +28,29 @@ const ANALYSIS_SCHEMA = {
     textItems: { type: 'array', items: { type: 'string' } },
     brandOnImage: { type: 'boolean' },
     note: { type: 'string' },
+    oldTopicImage: { type: 'boolean', description: 'The picture SHOWS the old health topic: the affected body part or organ, the symptom, a sufferer, a before/after, an anatomical diagram of that condition.' },
+    subject: { type: 'string', description: 'What the picture actually shows, in a few words.' },
   },
 };
 
+// When the page changes vertical, a picture of the OLD condition is the loudest
+// contradiction on it — a knee diagram on a hypertension page. The classifier
+// only ever saw "anatomical diagram -> leave", so such images survived the
+// rewrite untouched in every mode (measured 2026-09-08).
+function topicQuestion(params, brief) {
+  if (!verticalEnabled(params)) return '';
+  const v = (brief && brief.vertical) || {};
+  const from = v.oldVertical || params.verticalFrom || 'its current health topic';
+  const to = v.newVertical || params.verticalTo;
+  return `
+THE PAGE IS CHANGING TOPIC: from "${from}" to "${to}". Two extra fields are REQUIRED:
+- "subject": what the picture actually shows, in a few words (e.g. "knee joint x-ray", "woman holding her lower back", "product box on a table").
+- "oldTopicImage": true when the picture SHOWS the OLD topic — the affected body part or organ, a person suffering from it, the symptom, a before/after, or an anatomical/medical diagram of that condition. false for the product package, a neutral portrait, a badge, an icon, a payment logo or decoration.
+An anatomical or medical diagram of the OLD topic is NOT "leave" in this case: classify it by what it shows and set oldTopicImage=true.`;
+}
+
 // ---- vision: what's on the image? ----
-async function analyzeImage(buffer, mime, params) {
+async function analyzeImage(buffer, mime, params, brief) {
   // Downscale big images for the vision call to save tokens.
   let visBuf = buffer, visMime = mime;
   try {
@@ -52,6 +70,7 @@ Return STRICT JSON:
   • "leave" = decorative element, icon, logo, background, arrow, a person WITHOUT the product, an anatomical/medical diagram, first-aid/cross symbol, or anything with no translatable words and no product/brand.
 - hasText / textItems: readable WORDS (ignore pure numbers/symbols like "100%").
 - brandOnImage: does a product/brand NAME appear anywhere on it? true/false.
+${topicQuestion(params, brief)}
 Return ONLY the JSON.`;
   const content = [
     { type: 'text', text: prompt },
@@ -136,10 +155,14 @@ async function editImage(buffer, fileName, mime, analysis, params, brief, opts =
   // explicit isReviewImg flag.
   const composite = !!opts.offerRefUrl && (analysis.category === 'lifestyle' || !!opts.isReviewImg);
   const synthesizeFormPackage = !!opts.synthesizeFormPackage;
+  const redrawForTopic = !!opts.redrawForTopic && !composite;
   const formInstruction = formFactorDirective(params, brief);
   const topicLine = verticalImageLine(params, brief);
   let instruction, inputUrls;
-  if (composite) {
+  if (redrawForTopic) {
+    instruction = topicRedrawInstruction(analysis, params, brief);
+    inputUrls = [url];
+  } else if (composite) {
     instruction =
 `The FIRST image is a real photo showing a product. Replace the product/package shown in the FIRST image with the product from the SECOND image — match the SECOND image's packaging shape, colour, label and brand name "${params.offerName}". ` +
 `Keep the person, hands, pose, facial expression, background, lighting, framing and composition of the FIRST image EXACTLY as they are — change ONLY the product package. ` +
@@ -175,7 +198,7 @@ topicLine +
 
   let resultBuf, credits = 0, via = composite
     ? 'gpt-image-2(composite)'
-    : (synthesizeFormPackage ? 'gpt-image-2(form-package)' : 'gpt-image-2'), resultUrl;
+    : (redrawForTopic ? 'gpt-image-2(topic)' : (synthesizeFormPackage ? 'gpt-image-2(form-package)' : 'gpt-image-2')), resultUrl;
   try {
     const taskId = await ai.createImageTask({ prompt: instruction, inputUrls, aspectRatio: aspect, resolution: '1K' });
     const r = await ai.pollImageTask(taskId, { timeoutMs: 300000, intervalMs: 4000 });
@@ -193,7 +216,7 @@ topicLine +
       try {
         const g = await ai.editImageFallback(model, { prompt: fbPrompt, inputUrls: fbInputs, aspectRatio: aspect });
         resultUrl = g.url; credits = g.credits || 0;
-        via = composite ? g.via + '(composite)' : (synthesizeFormPackage ? g.via + '(form-package)' : g.via);
+        via = composite ? g.via + '(composite)' : (redrawForTopic ? g.via + '(topic)' : (synthesizeFormPackage ? g.via + '(form-package)' : g.via));
         resultBuf = await ai.downloadBuffer(resultUrl); done = true; break;
       } catch (e2) { lastErr = e2; }
     }
@@ -208,6 +231,24 @@ topicLine +
 
   const finalBuf = await refit(resultBuf, dims);
   return { buffer: finalBuf, credits, resultUrl, dims, via };
+}
+
+// Redraw a picture of the OLD condition as the equivalent for the new one.
+// Everything that makes the page look like itself — composition, framing,
+// palette, lighting, realism — is held fixed; only the subject moves.
+function topicRedrawInstruction(analysis, params, brief) {
+  const v = (brief && brief.vertical) || {};
+  const from = v.oldVertical || params.verticalFrom || 'the previous health topic';
+  const to = v.newVertical || params.verticalTo;
+  const hints = (Array.isArray(v.conceptMap) ? v.conceptMap : []).slice(0, 8)
+    .map(pair => `${pair.from} → ${pair.to}`).join('; ');
+  const shows = analysis && analysis.subject ? ` The picture currently shows: ${analysis.subject}.` : '';
+  return `This image is on a landing page that now advertises a product for "${to}" instead of "${from}".${shows} ` +
+    `Redraw it so that it depicts the equivalent subject for "${to}" — the organ, body part, symptom, measurement or scene that belongs to the NEW topic${hints ? ` (use these equivalences: ${hints})` : ''}. ` +
+    `Keep the SAME composition, framing, camera angle, colour palette, lighting, background, style and level of realism, and the SAME image dimensions and crop — only the subject changes. ` +
+    `If a person is shown, keep their age, gender, ethnicity, clothing and general pose; change only what they are doing or where the problem is. ` +
+    `Translate and adapt every visible word to the new topic in ${langDirective(params)}; never add text, logos or watermarks that were not there. ` +
+    `Do not invent medical numbers, scales, certificates or dosages. Keep it photorealistic and clean.`;
 }
 
 async function refit(resultBuf, dims) {
@@ -255,4 +296,19 @@ function pickAspect(w, h) {
 function extFromMime(m) { for (const k of Object.keys(MIME)) if (MIME[k] === m) return k; return '.png'; }
 function hashCode(s) { let h = 0; for (let i = 0; i < s.length; i++) { h = (h << 5) - h + s.charCodeAt(i); h |= 0; } return h; }
 
-module.exports = { analyzeImage, editImage, reencode, fitReplace, meta, mimeForExt, verticalImageLine, ANALYSIS_SCHEMA };
+// Should this picture be redrawn because the page changed topic? Only when a
+// vertical change was actually requested and the classifier says the picture
+// shows the old one. A product package is left to the form-factor path, which
+// knows how to rebuild packaging without inventing a new product.
+function shouldRedrawForTopic(analysis, params, brief) {
+  if (!verticalEnabled(params)) return false;
+  if (!analysis || analysis.oldTopicImage !== true) return false;
+  if (analysis.category === 'product_hero') return false;
+  void brief;
+  return true;
+}
+
+module.exports = {
+  analyzeImage, editImage, reencode, fitReplace, meta, mimeForExt,
+  verticalImageLine, shouldRedrawForTopic, topicRedrawInstruction, topicQuestion, ANALYSIS_SCHEMA,
+};

@@ -15,6 +15,9 @@ function parseAdaptParams(body) {
   return {
     operation: 'adapt',
     offerForm,
+    // Pictures of the old topic contradict the adapted copy, so they are
+    // adapted too by default; the image edits run on kie.ai.
+    adaptImages: b.adaptImages != null,
     ...vertical,
   };
 }

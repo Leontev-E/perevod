@@ -129,11 +129,17 @@ test('the sign-off refuses to call a no-op or a rolled-back archive clean', () =
   assert.equal(adapt.evaluateSignoff({ report: { files: [], changedUnits: 5 }, render: { verdict: 'skipped' } }).verdict, 'ok');
 });
 
-test('the adaptation never touches prices, discounts, geo forms or images', () => {
+test('the adaptation never touches prices, discounts, geo forms or copy length', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'adaptPipeline.js'), 'utf8');
-  for (const forbidden of ['priceConsistency', 'applyDiscount', 'geoforms', 'imageAgent', 'textAgent', 'shortenAgent']) {
+  for (const forbidden of ['priceConsistency', 'applyDiscount', 'geoforms', 'textAgent', 'shortenAgent']) {
     assert.doesNotMatch(source, new RegExp(forbidden), `an "adapt" job must not run ${forbidden}`);
   }
+  // Images ARE adapted here: a picture of the old topic contradicts the copy.
+  assert.match(source, /imageAgent\.analyzeImage/);
+  assert.match(source, /shouldRedrawForTopic/);
+  // ...and once they are edited they leave the byte-for-byte contract, which
+  // must still cover the backend files.
+  assert.match(source, /integritySnapshot\(siteRoot, \{ includeImages: !withImages \}\)/);
   // What it must do: both passes, both postflight scans, and the integrity check.
   assert.match(source, /verticalAgent\.adaptUnits/);
   assert.match(source, /resolveFormFactorConsistency/);
@@ -152,6 +158,7 @@ test('the third service is wired into the UI and the server', () => {
   assert.match(page, /name="verticalToggle"/);
   assert.match(page, /name="verticalTo"/);
   assert.match(page, /name="offerForm"/);
+  assert.match(page, /name="adaptImages"[^>]*checked/);
   assert.match(page, /Ничего не переводим и не сокращаем/);
   assert.doesNotMatch(page, /name="targetWords"|name="newPrice"|name="country"/, 'no translation or shortening controls belong here');
 

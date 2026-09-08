@@ -92,10 +92,13 @@ function hashFile(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
-function integritySnapshot(siteRoot) {
+// Protected files that must come back byte-for-byte. Images are part of that
+// contract for shortening (it never edits them); a job that DOES adapt images
+// passes includeImages:false and checks only the backend files.
+function integritySnapshot(siteRoot, { includeImages = true } = {}) {
   const snapshot = new Map();
   for (const file of walkAllFiles(siteRoot)) {
-    if (files.isExcludedFile(file.relpath) || files.isImage(file.relpath)) {
+    if (files.isExcludedFile(file.relpath) || (includeImages && files.isImage(file.relpath))) {
       snapshot.set(file.relpath, hashFile(file.abspath));
     }
   }

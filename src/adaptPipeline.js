@@ -10,6 +10,8 @@
 // product the page is about, since no buyer form supplies that here.
 const fs = require('fs');
 const path = require('path');
+const pLimit = require('p-limit');
+const cfg = require('./config');
 const jobsStore = require('./jobs');
 const { extractZip, zipDir } = require('./util/ziputil');
 const files = require('./util/files');
@@ -20,6 +22,8 @@ const { integritySnapshot, verifyIntegrity } = require('./shortenPipeline');
 const ai = require('./ai');
 const controller = require('./agents/controller');
 const verticalAgent = require('./agents/verticalAgent');
+const imageAgent = require('./agents/imageAgent');
+const { shouldSynthesizeFormPackage } = require('./imageFormPolicy');
 const { verticalEnabled, scanVerticalResidue, enforceVerticalSignoff } = require('./vertical');
 const {
   resolveFormFactorConsistency, verifyRawFormFactorFiles, mergePostflightFormReport,
@@ -157,6 +161,104 @@ function applyFile(pf, map, backupDir) {
   return rec;
 }
 
+// ---- images ---------------------------------------------------------------------
+// Only images the site actually references, grouped by name so a .webp variant
+// never keeps showing what its .png sibling no longer shows.
+const REF_EXTS = new Set(['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json', '.css']);
+function referenceBlob(all) {
+  let blob = '';
+  for (const f of all) {
+    if (!REF_EXTS.has(path.extname(f.relpath).toLowerCase())) continue;
+    try { blob += '\n' + fs.readFileSync(f.abspath, 'latin1'); } catch { /* skip */ }
+    if (blob.length > 8 * 1024 * 1024) break;
+  }
+  return blob;
+}
+function isReferenced(relpath, blob) {
+  return blob.includes(path.basename(relpath)) || blob.includes(relpath.split(path.sep).join('/'));
+}
+
+function groupImages(imageFiles) {
+  const groups = new Map();
+  for (const f of imageFiles) {
+    const ext = path.extname(f.relpath).toLowerCase();
+    const key = f.relpath.slice(0, -ext.length);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ ...f, ext });
+  }
+  const order = { '.png': 0, '.jpg': 1, '.jpeg': 1, '.webp': 2 };
+  return [...groups.values()].map(g => g.sort((a, b) => (order[a.ext] ?? 9) - (order[b.ext] ?? 9)));
+}
+
+async function adaptImages(id, siteRoot, params, brief, report, backupDir) {
+  const all = files.walkFiles(siteRoot);
+  const candidates = all.filter(f => !files.isExcludedFile(f.relpath) && files.isEditableRaster(f.relpath));
+  if (!candidates.length) { log(id, 'progress', 'Картинок в архиве нет.'); return; }
+  const blob = referenceBlob(all);
+  const referenced = candidates.filter(f => isReferenced(f.relpath, blob));
+  const groups = groupImages(referenced.length ? referenced : candidates);
+  log(id, 'step', `Смотрим картинки (${groups.length}) и адаптируем те, что про старый оффер…`);
+
+  const limit = pLimit(cfg.imageConcurrency);
+  let analyzed = 0, edited = 0, left = 0, skipped = 0;
+  await Promise.all(groups.map(group => limit(async () => {
+    const primary = group[0];
+    if (edited >= cfg.maxImages) { skipped++; return; }
+    let buf;
+    try { buf = fs.readFileSync(primary.abspath); } catch { return; }
+    const mime = imageAgent.mimeForExt(primary.ext);
+    let dims;
+    try { dims = await imageAgent.meta(buf); } catch { dims = { width: 0, height: 0 }; }
+    if (dims.width && dims.height && dims.width < 64 && dims.height < 64) { skipped++; return; }
+
+    const rec = { relpath: primary.relpath, changed: false };
+    let analysis;
+    try { analysis = await imageAgent.analyzeImage(buf, mime, params, brief); analyzed++; }
+    catch (error) {
+      log(id, 'warn', `Анализ ${primary.relpath}: ${error.message}`);
+      rec.kind = 'analysis-failed';
+      report.images.push(rec);
+      return;
+    }
+    rec.category = analysis.category;
+    rec.subject = analysis.subject || '';
+    const redrawForTopic = imageAgent.shouldRedrawForTopic(analysis, params, brief);
+    const synthesizeFormPackage = shouldSynthesizeFormPackage(false, params, analysis, false);
+    const hasWords = (analysis.textItems || []).some(t => /\p{L}{2,}/u.test(String(t)));
+    // Nothing about this picture belongs to the offer: an icon, a badge, a
+    // payment logo, a decorative background.
+    if (!(redrawForTopic || synthesizeFormPackage || hasWords || analysis.brandOnImage)) {
+      left++; rec.kind = 'left'; report.images.push(rec); return;
+    }
+    try {
+      const res = await imageAgent.editImage(buf, path.basename(primary.relpath), mime, analysis, params, brief,
+        { redrawForTopic, synthesizeFormPackage });
+      if (res.unchanged) { left++; rec.kind = 'left-unchanged'; report.images.push(rec); return; }
+      backupOriginal(primary, backupDir);
+      fs.writeFileSync(primary.abspath, res.buffer);
+      for (const sibling of group.slice(1)) {
+        try {
+          backupOriginal(sibling, backupDir);
+          fs.writeFileSync(sibling.abspath, await imageAgent.reencode(res.buffer, sibling.ext, res.dims));
+        } catch (error) { log(id, 'warn', `Вариант ${sibling.relpath}: ${error.message}`); }
+      }
+      rec.changed = true;
+      rec.kind = redrawForTopic ? 'topic-redrawn' : (synthesizeFormPackage ? 'form-package' : 'edited');
+      rec.via = res.via;
+      rec.preview = `/preview/${id}/${primary.relpath}`;
+      rec.original = `/original/${id}/${primary.relpath}`;
+      edited++;
+      log(id, 'image', `✓ ${primary.relpath}: ${rec.kind === 'topic-redrawn' ? 'перерисована под новую вертикаль' : (rec.kind === 'form-package' ? 'упаковка под новый форм-фактор' : 'текст на картинке')} (${res.via})`);
+    } catch (error) {
+      log(id, 'warn', `Правка ${primary.relpath}: ${error.message}`);
+      rec.reason = error.message;
+    }
+    report.images.push(rec);
+  })));
+  report.imagesSummary = { total: groups.length, analyzed, edited, left, skipped };
+  log(id, 'progress', `Картинки: проанализировано ${analyzed}, изменено ${edited}, оставлено как есть ${left}${skipped ? ', пропущено ' + skipped : ''}.`);
+}
+
 function evaluateSignoff({ report, render }) {
   const reasons = [];
   if (report.files.some(f => f.rolledBack)) reasons.push('часть файлов откачена защитой вёрстки');
@@ -177,7 +279,7 @@ async function runJob(job) {
   const outDir = path.join(dir, 'out');
   const backupDir = path.join(dir, 'originals');
   const params = job.params;
-  const report = { operation: 'adapt', files: [], changedUnits: 0, vertical: { enabled: false }, formFactor: { enabled: false } };
+  const report = { operation: 'adapt', files: [], images: [], changedUnits: 0, vertical: { enabled: false }, formFactor: { enabled: false } };
   let stopHeartbeat = () => {};
 
   try {
@@ -187,11 +289,23 @@ async function runJob(job) {
     const budget = await ai.checkBudget();
     if (!budget.ok) throw new Error(budget.message);
 
+    // Images are edited on kie.ai; without a key or credits the stage is
+    // skipped up front rather than failing once per file.
+    let withImages = params.adaptImages !== false;
+    if (withImages) {
+      const imageBudget = await ai.checkImageBudget();
+      if (imageBudget.missing) { withImages = false; log(id, 'warn', 'Ключ kie.ai не задан — картинки останутся как есть (тексты адаптируются полностью).'); }
+      else if (imageBudget.ok === false) { withImages = false; log(id, 'warn', `На kie.ai нет кредитов${typeof imageBudget.balance === 'number' ? ' (баланс ' + imageBudget.balance.toFixed(2) + ')' : ''} — картинки останутся как есть.`); }
+    }
+    report.imagesEnabled = withImages;
+
     fs.mkdirSync(backupDir, { recursive: true });
     log(id, 'step', 'Распаковываем архив и фиксируем защищённые файлы…');
     const siteRoot = extractZip(path.join(dir, 'upload.zip'), outDir);
     job.siteRoot = siteRoot;
-    const integrityBefore = integritySnapshot(siteRoot);
+    // When images are adapted they are no longer part of the byte-for-byte
+    // contract; the backend files still are.
+    const integrityBefore = integritySnapshot(siteRoot, { includeImages: !withImages });
 
     log(id, 'step', 'Читаем лендинг: язык, продукт, что и где написано…');
     const scan = scanSite(siteRoot);
@@ -277,6 +391,15 @@ async function runJob(job) {
       }
     }
 
+    // ---- 3.5 images ----
+    if (withImages) {
+      await adaptImages(id, siteRoot, params, brief, report, backupDir);
+    } else if (params.adaptImages !== false) {
+      log(id, 'progress', 'Картинки не адаптируются (нет ключа или кредитов kie.ai).');
+    } else {
+      log(id, 'progress', 'Картинки не трогаем (отключено в форме).');
+    }
+
     // ---- 4. what actually shipped ----
     const rawFiles = collectRawTextFiles(siteRoot);
     if (verticalBrief) {
@@ -328,8 +451,8 @@ async function runJob(job) {
       units: scan.units.length,
       changed: report.changedUnits,
       filesRolledBack: report.files.filter(f => f.rolledBack).length,
-      imagesChanged: 0,
-      imagesTotal: [...integrityBefore.keys()].filter(relpath => files.isImage(relpath)).length,
+      imagesChanged: report.images.filter(i => i.changed).length,
+      imagesTotal: (report.imagesSummary && report.imagesSummary.total) || 0,
     };
 
     let signoff = evaluateSignoff({ report, render: renderVerdict });
@@ -356,4 +479,4 @@ async function runJob(job) {
   }
 }
 
-module.exports = { runJob, scanSite, detectPageContext, applyFile, evaluateSignoff, collectRawTextFiles };
+module.exports = { runJob, scanSite, detectPageContext, applyFile, evaluateSignoff, collectRawTextFiles, adaptImages, groupImages, isReferenced, referenceBlob };
