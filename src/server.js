@@ -9,6 +9,7 @@ const ui = require('./ui');
 const jobsStore = require('./jobs');
 const pipeline = require('./pipeline');
 const shortenPipeline = require('./shortenPipeline');
+const adaptPipeline = require('./adaptPipeline');
 const settings = require('./settings');
 const ai = require('./ai');
 const kie = require('./kie');
@@ -17,6 +18,7 @@ const { stripPhpSafe } = require('./extract/mask');
 const { defaultsFor } = require('./util/lang');
 const { parseUploadParams } = require('./uploadParams');
 const { parseShortenParams } = require('./shortenParams');
+const { parseAdaptParams } = require('./adaptParams');
 
 const app = express();
 app.disable('x-powered-by');
@@ -144,6 +146,7 @@ app.post('/settings', requireAuth, (req, res) => {
 // ---- pages ----
 app.get('/', requireAuth, async (req, res) => res.send(ui.uploadPage(pageState(await cachedBalance()))));
 app.get('/shorten', requireAuth, async (req, res) => res.send(ui.shortenPage(pageState(await cachedBalance()))));
+app.get('/adapt', requireAuth, async (req, res) => res.send(ui.adaptPage(pageState(await cachedBalance()))));
 
 const uploadFields = upload.fields([{ name: 'archive', maxCount: 1 }, { name: 'offerPhotos', maxCount: 8 }]);
 app.post('/upload', requireAuth, uploadFields, (req, res) => {
@@ -185,6 +188,26 @@ app.post('/shorten-upload', requireAuth, shortenUpload, (req, res) => {
   return res.redirect('/job/' + job.id);
 });
 
+// Change the offer's vertical and/or form factor, with no translation and no
+// shortening: the archive comes back in its own language, same length.
+const adaptUpload = upload.single('archive');
+app.post('/adapt-upload', requireAuth, adaptUpload, (req, res) => {
+  if (!settings.hasTextProvider()) return res.redirect('/settings?nokey=1');
+  if (!req.file) return res.status(400).send('Нет файла архива');
+  let params;
+  try {
+    params = parseAdaptParams(req.body);
+  } catch (error) {
+    return res.status(400).type('text').send('Некорректные параметры: ' + String(error.message || error));
+  }
+  params.sourceName = path.basename(req.file.originalname || 'landing.zip');
+  const job = jobsStore.createJob(params);
+  const jd = jobsStore.jobDir(job.id);
+  fs.writeFileSync(path.join(jd, 'upload.zip'), req.file.buffer);
+  setImmediate(() => adaptPipeline.runJob(jobsStore.getJob(job.id)));
+  return res.redirect('/job/' + job.id);
+});
+
 app.get('/job/:id', requireAuth, (req, res) => {
   const job = jobsStore.getJob(req.params.id);
   if (!job) return res.status(404).send('Задача не найдена');
@@ -212,12 +235,13 @@ app.get('/download/:id', requireAuth, (req, res) => {
   const zip = path.join(jobsStore.jobDir(req.params.id), 'result.zip');
   if (!fs.existsSync(zip)) return res.status(404).send('Архив не готов');
   const p = jobsStore.getJob(req.params.id);
-  const isShorten = p && p.params && p.params.operation === 'shorten';
-  const originalBase = isShorten && p.params.sourceName
+  const operation = (p && p.params && p.params.operation) || 'translate';
+  const suffix = { shorten: '_shortened.zip', adapt: '_adapted.zip' }[operation];
+  const originalBase = suffix && p.params.sourceName
     ? path.basename(p.params.sourceName, path.extname(p.params.sourceName))
     : '';
-  const name = isShorten
-    ? (originalBase.replace(/[^\p{L}\p{N}._-]+/gu, '_') || 'landing') + '_shortened.zip'
+  const name = suffix
+    ? (originalBase.replace(/[^\p{L}\p{N}._-]+/gu, '_') || 'landing') + suffix
     : (p && p.params && p.params.offerName ? p.params.offerName.replace(/[^\w.-]+/g, '_') : 'landing') + '_' + (p && p.params && p.params.country || '') + '.zip';
   res.download(zip, name);
 });

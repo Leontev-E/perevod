@@ -104,9 +104,11 @@ addEventListener('mouseleave',function(){if(logo)logo.style.transform='';});})()
 
 function layout(title, body, opts) {
   const o = opts || {};
-  const active = o.active === 'shorten' ? 'shorten' : 'translate';
-  const newHref = o.newHref || (active === 'shorten' ? '/shorten' : '/');
-  const newLabel = o.newLabel || (active === 'shorten' ? '＋ Новое сокращение' : '＋ Новый перевод');
+  const active = ['shorten', 'adapt'].includes(o.active) ? o.active : 'translate';
+  const HOME = { translate: '/', shorten: '/shorten', adapt: '/adapt' };
+  const NEW = { translate: '＋ Новый перевод', shorten: '＋ Новое сокращение', adapt: '＋ Новая адаптация' };
+  const newHref = o.newHref || HOME[active];
+  const newLabel = o.newLabel || NEW[active];
   const action = o.home === false ? `<a class="btn blue" href="${newHref}">${newLabel}</a>` : '';
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} · AI‑редактор лендингов</title>
@@ -118,13 +120,14 @@ ${FONTS}<style>${CSS}</style></head><body>
 <div class="top">
   <a class="brand" href="/">
     <div class="logo" id="heroLogo">П</div>
-    <div><h1><span class="grad-text">AI‑редактор лендингов</span></h1><div class="sub">Переводите сайты под новое ГЕО или сокращайте основной текст без потери смысла. Формы, код и вёрстка защищены на каждом шаге.</div></div>
+    <div><h1><span class="grad-text">AI‑редактор лендингов</span></h1><div class="sub">Переводите сайты под новое ГЕО, сокращайте текст без потери смысла или меняйте вертикаль и форм-фактор оффера. Формы, код и вёрстка защищены на каждом шаге.</div></div>
   </a>
   <div class="row">${action}<a class="btn ghost" href="/settings">⚙ Настройки</a></div>
 </div>
 <nav class="service-tabs" aria-label="Инструменты">
   <a href="/"${active === 'translate' ? ' class="active" aria-current="page"' : ''}>🌍 Перевод</a>
   <a href="/shorten"${active === 'shorten' ? ' class="active" aria-current="page"' : ''}>✂ Сокращение</a>
+  <a href="/adapt"${active === 'adapt' ? ' class="active" aria-current="page"' : ''}>🧬 Смена оффера</a>
 </nav>
 ${body}
 <div class="foot">AI‑обработка лендингов с защитой структуры · <a href="/settings">ключи ИИ</a> · <a href="/logout" onclick="return confirm('Выйти?')">выйти</a></div>
@@ -187,6 +190,18 @@ function verticalSection(idPrefix, what) {
   <script>(function(){var t=document.getElementById('${p}-vertical-toggle'),w=document.getElementById('${p}-vertical-wrap'),to=document.getElementById('${p}-vertical-to');function sync(){w.style.display=t.checked?'block':'none';to.required=t.checked;}t.addEventListener('change',sync);sync();})();</script>`;
 }
 
+const FORM_FACTORS = ['гель', 'крем', 'мазь', 'капсулы', 'таблетки', 'свечи', 'саше', 'порошок', 'капли', 'спрей', 'сироп', 'пластырь', 'чай / сбор'];
+
+// Shared by the translation form and the offer-adaptation form.
+function formFactorField(idPrefix, { required = false } = {}) {
+  return `<div class="field">
+    <label>Новый форм-фактор ${required ? '' : '<span class="hint" style="display:inline">— по желанию</span>'}</label>
+    <input type="text" name="offerForm" id="${idPrefix}-offer-form" list="${idPrefix}-offer-form-options" placeholder="Например: гель" autocomplete="off">
+    <datalist id="${idPrefix}-offer-form-options">${FORM_FACTORS.map(v => `<option value="${esc(v)}">`).join('')}</datalist>
+    <span class="hint">Если не выбран новый форм-фактор, сохраним исходный. При замене перепишем связанные инструкции и упаковку без выдумывания дозировки.</span>
+  </div>`;
+}
+
 function optionList(selected) {
   return Object.keys(MAP)
     .sort((a, b) => MAP[a].name.localeCompare(MAP[b].name, 'ru'))
@@ -220,14 +235,7 @@ function uploadPage(opts) {
     <div class="field" style="grid-column:span 2"><label>Название оффера</label><input type="text" name="offerName" placeholder="Например: ArtroFlex" required>
       <span class="hint">Как назвать продукт в переводе — подставим везде: в текст, формы и на картинки.</span></div>
   </div>
-  <div class="field">
-    <label>Новый форм-фактор <span class="hint" style="display:inline">— по желанию</span></label>
-    <input type="text" name="offerForm" list="offer-form-options" placeholder="Например: гель" autocomplete="off">
-    <datalist id="offer-form-options">
-      ${['гель','крем','мазь','капсулы','таблетки','свечи','саше','порошок','капли','спрей','сироп','пластырь','чай / сбор'].map(v => `<option value="${v}">`).join('')}
-    </datalist>
-    <span class="hint">Если не выбран новый форм-фактор, сохраним исходный. При замене перепишем связанные инструкции без выдумывания дозировки.</span>
-  </div>
+  ${formFactorField('tr')}
   <div class="grid3">
     <div class="field"><label>Цена сейчас</label><input type="text" name="newPrice" placeholder="49" required></div>
     <div class="field"><label>Цена до скидки</label><input type="text" name="oldPrice" placeholder="98" required></div>
@@ -340,20 +348,67 @@ document.getElementById('shorten-form').addEventListener('submit',function(){var
 </script>`, { active: 'shorten' });
 }
 
+function adaptPage(opts) {
+  const banner = providerBanner(opts, 'адаптация');
+  return layout('Смена оффера', `${banner}<div class="card">
+<div class="tag" style="margin-bottom:18px">Смена оффера без перевода</div>
+<h2>Тот же лендинг — другой оффер</h2>
+<div class="note" style="margin:6px 0 22px">Язык страницы, объём текста, цены, формы и вёрстка остаются как есть. Меняется только то, ЧЕМ является оффер: вертикаль (суставы → гипертония) и/или форм-фактор (крем → капсулы). Ничего не переводим и не сокращаем.</div>
+<form method="post" action="/adapt-upload" enctype="multipart/form-data" id="adapt-form">
+  <div class="field">
+    <label>Лендинг (.zip)</label>
+    <div class="drop" id="adapt-drop"><input type="file" name="archive" id="adapt-file" accept=".zip" required style="display:none">
+      <div id="adapt-dropmsg" class="disp" style="font-size:19px;font-weight:600;color:var(--ink)">Перетащите ZIP сюда</div>
+      <div style="margin-top:6px">или <a href="#" id="adapt-pick">выберите файл</a></div></div>
+    <span class="hint">Язык лендинга и название оффера определим сами по тексту. Файлы api.php, error.php, success.php и папки success/ error/ не трогаем.</span>
+  </div>
+
+  ${verticalSection('ad', 'язык страницы при этом не меняется')}
+  ${formFactorField('ad')}
+
+  <div class="alert ok" style="margin:18px 0">
+    <b>Что меняем:</b> проблему и симптомы, механизм действия, преимущества, слова эксперта, отзывы, заголовки, подписи к картинкам, упаковку и способ применения.<br>
+    <b>Что не трогаем:</b> язык, объём текста, цены и скидки, формы и скрытые поля, таймеры, имена, ссылки, код и картинки.
+  </div>
+  <button class="btn big" type="submit" id="adapt-go">Адаптировать оффер →</button>
+  <div class="note">На выходе — превью, отчёт и готовый ZIP. Если где-то осталась старая тема или старый форм-фактор, архив честно помечается «нужна проверка».</div>
+</form></div>
+<script>
+(function(){
+var file=document.getElementById('adapt-file'),drop=document.getElementById('adapt-drop'),msg=document.getElementById('adapt-dropmsg');
+document.getElementById('adapt-pick').onclick=function(e){e.preventDefault();file.click();};
+file.onchange=function(){if(file.files[0])msg.textContent='📦 '+file.files[0].name+' ('+Math.round(file.files[0].size/1024)+' КБ)';};
+['dragover','dragenter'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add('drag');});});
+['dragleave','drop'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.remove('drag');});});
+drop.addEventListener('drop',function(e){if(e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
+document.getElementById('adapt-form').addEventListener('submit',function(e){
+  var v=document.getElementById('ad-vertical-toggle').checked&&document.getElementById('ad-vertical-to').value.trim();
+  var f=document.getElementById('ad-offer-form').value.trim();
+  if(!v&&!f){e.preventDefault();alert('Выберите хотя бы одно изменение: новую вертикаль или новый форм-фактор.');return;}
+  var g=document.getElementById('adapt-go');g.disabled=true;g.textContent='Загружаем…';
+});
+})();
+</script>`, { active: 'adapt' });
+}
+
 function jobPage(job) {
   const p = job.params || {};
   const isShorten = p.operation === 'shorten';
+  const isAdapt = p.operation === 'adapt';
   const formSummary = (p.offerForm ? ` · <span class="muted">Форм-фактор: ${esc(p.offerForm)}</span>` : '')
     + (p.verticalChange && p.verticalTo ? ` · <span class="muted">Вертикаль: ${esc(p.verticalFrom || 'авто')} → ${esc(p.verticalTo)}</span>` : '');
   const shortenTarget = p.shortenMode === 'percent'
     ? `сократить примерно на <b>${esc(p.reductionPercent)}%</b>`
     : `цель около <b>${esc(p.targetWords)} слов</b>`;
-  const summary = isShorten
-    ? `<b>Сокращение лендинга</b> · ${shortenTarget}<span class="muted"> · формы, код и изображения защищены</span>${formSummary}`
-    : `<b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}`;
-  const newHref = isShorten ? '/shorten' : '/';
-  const newLabel = isShorten ? '＋ Новое сокращение' : '＋ Новый перевод';
-  return layout(isShorten ? 'Сокращение' : 'Перевод', `<div class="card">
+  const summary = isAdapt
+    ? `<b>Смена оффера</b><span class="muted"> · без перевода и сокращения; язык, цены и формы сохраняются</span>${formSummary}`
+    : (isShorten
+      ? `<b>Сокращение лендинга</b> · ${shortenTarget}<span class="muted"> · формы, код и изображения защищены</span>${formSummary}`
+      : `<b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}`);
+  const active = isAdapt ? 'adapt' : (isShorten ? 'shorten' : 'translate');
+  const newHref = isAdapt ? '/adapt' : (isShorten ? '/shorten' : '/');
+  const newLabel = isAdapt ? '＋ Новая адаптация' : (isShorten ? '＋ Новое сокращение' : '＋ Новый перевод');
+  return layout(isAdapt ? 'Смена оффера' : (isShorten ? 'Сокращение' : 'Перевод'), `<div class="card">
   <div class="row" style="justify-content:space-between">
     <div style="font-weight:600">${summary}</div>
     <span class="pill run" id="status">${esc(job.status)}</span>
@@ -364,6 +419,7 @@ function jobPage(job) {
 <script>
 var JOB=${JSON.stringify(job.id)};
 var IS_SHORTEN=${JSON.stringify(isShorten)};
+var IS_ADAPT=${JSON.stringify(isAdapt)};
 var logEl=document.getElementById('log'),statusEl=document.getElementById('status'),resEl=document.getElementById('result');
 function line(ev){var cls='l-'+(ev.type||'');var pre=ev.type==='step'?'▶ ':(ev.type==='warn'?'⚠ ':(ev.type==='error'?'✖ ':(ev.type==='file'?'':(ev.type==='image'?'':(ev.type==='done'?'✔ ':'· ')))));var d=document.createElement('div');d.className=cls;d.textContent=pre+(ev.msg||'');logEl.appendChild(d);logEl.scrollTop=logEl.scrollHeight;}
 function setStatus(s){var m={done:'готово',review:'нужна проверка',error:'ошибка',running:'в работе',queued:'в очереди'};statusEl.textContent=m[s]||s;statusEl.className='pill '+(s==='done'?'ok':(s==='review'?'warn':(s==='error'?'err':'run')));}
@@ -371,7 +427,10 @@ function russianAuditSummary(summary,qa){var s=String(summary||'');var letters=s
 function showResult(r){if(!r)return;var needsReview=!!(r.signoff&&r.signoff.verdict==='review');var title=needsReview?'Нужна проверка':'Готово';var icon=needsReview?'⚠':'🎉';var color=needsReview?'#b45309':'#059669';var shadow=needsReview?'rgba(180,83,9,.35)':'rgba(5,150,105,.4)';var h='<div class="card lift" style="box-shadow:0 24px 50px -18px '+shadow+',inset 0 1px 0 rgba(255,255,255,.9)"><div class="tag" style="margin-bottom:14px;color:'+color+'">'+title+'</div><h2>'+title+' '+icon+'</h2><div class="row" style="margin-top:14px"><a class="btn green" href="'+r.zip+'">⬇ Скачать ZIP</a> <a class="btn blue" href="'+r.preview+'" target="_blank">👁 Превью</a> <a class="btn ghost" href="${newHref}">${newLabel}</a></div>';if(r.signoff&&r.signoff.message){h+='<div class="alert'+(needsReview?'':' ok')+'" style="margin-top:16px">'+esc(r.signoff.message)+'</div>';}
 if(r.report&&r.report.vertical&&r.report.vertical.enabled){var vt=r.report.vertical;h+='<div style="margin-top:18px"><b>Смена вертикали</b><div class="kv"><span>Тема</span><b>'+esc(vt.from||'—')+' → '+esc(vt.to||'—')+'</b></div>'+(vt.unavailable?'<div class="alert" style="margin-top:12px">ИИ-анализ страницы не ответил — вертикаль не изменена, проверьте текст.</div>':'<div class="kv"><span>Переписано фрагментов</span><b>'+(vt.rewritten||0)+'</b></div><div class="kv"><span>Без изменений</span><b>'+(vt.kept||0)+'</b></div><div class="kv"><span>Отклонено защитой</span><b>'+(vt.rejected||0)+'</b></div><div class="kv"><span>Остаток старой темы</span><b>'+(vt.unresolved||0)+'</b></div>'+(vt.expertSpecialty?'<div class="kv"><span>Эксперт</span><b>'+esc(vt.expertSpecialty)+'</b></div>':''))+'</div>';if(vt.unresolved){h+='<div class="alert" style="margin-top:12px">Остались упоминания старой вертикали — проверьте их в превью.</div>';}}
 if(r.report&&r.report.render&&r.report.render.verdict){var rv=r.report.render;if(rv.verdict==='regression'){h+='<div class="alert" style="margin-top:16px">Возможно, где-то поехал элемент — на всякий случай откройте превью и проверьте глазами.</div>';}else if(rv.verdict==='ok'){h+='<div class="alert ok" style="margin-top:16px">Проверили в настоящем браузере — вёрстка и форма на месте.</div>';}}
-if(IS_SHORTEN&&r.report){var sr=r.report;h+='<div style="margin-top:18px"><b>Основной текст</b><div class="kv"><span>Было</span><b>'+(sr.sourceWords||0)+' слов</b></div><div class="kv"><span>Стало</span><b>'+(sr.finalWords||0)+' слов</b></div><div class="kv"><span>Сокращение</span><b>−'+(sr.reductionPercent||0)+'%</b></div><div class="kv"><span>Рабочая цель</span><b>≈'+(sr.effectiveTarget||0)+' слов</b></div></div>';
+if(IS_ADAPT&&r.report){var ar=r.report;var at=ar.totals||{};
+h+='<div style="margin-top:18px"><b>Что изменилось</b><div class="kv"><span>Изменено фрагментов</span><b>'+(at.changed||0)+' из '+(at.units||0)+'</b></div><div class="kv"><span>Файлов обработано</span><b>'+(at.textFiles||0)+'</b></div><div class="kv"><span>Откатов (защита вёрстки)</span><b>'+(at.filesRolledBack||0)+'</b></div><div class="kv"><span>Картинки</span><b>не тронуты ('+(at.imagesTotal||0)+')</b></div></div>';
+if(ar.detected){h+='<div style="margin-top:18px"><b>Определено по странице</b><div class="kv"><span>Язык</span><b>'+esc(ar.detected.language||'—')+'</b></div>'+(ar.detected.offerNames&&ar.detected.offerNames.length?'<div class="kv"><span>Оффер</span><b>'+esc(ar.detected.offerNames.join(', '))+'</b></div>':'')+'</div>';}
+}else if(IS_SHORTEN&&r.report){var sr=r.report;h+='<div style="margin-top:18px"><b>Основной текст</b><div class="kv"><span>Было</span><b>'+(sr.sourceWords||0)+' слов</b></div><div class="kv"><span>Стало</span><b>'+(sr.finalWords||0)+' слов</b></div><div class="kv"><span>Сокращение</span><b>−'+(sr.reductionPercent||0)+'%</b></div><div class="kv"><span>Рабочая цель</span><b>≈'+(sr.effectiveTarget||0)+' слов</b></div></div>';
 if(sr.safetyAdjusted){h+='<div class="alert" style="margin-top:12px">Запрошенный объём был ниже безопасного минимума: редактор сохранил больше текста, чтобы не потерять смысл и аргументацию.</div>';}
 if(sr.audit){var qa=sr.audit;h+='<div style="margin-top:18px"><b>Независимый смысловой аудит</b><div class="kv"><span>Смысл и факты</span><b>'+(qa.coverageOk&&qa.factualFidelity?'сохранены':'нужна проверка')+'</b></div><div class="kv"><span>Сила аргументации</span><b>'+(qa.persuasionPreserved?'сохранена':'нужна проверка')+'</b></div><div class="kv"><span>Замечаний</span><b>'+((qa.issues&&qa.issues.length)||0)+'</b></div></div>';if(qa.summary){h+='<div class="note">'+esc(russianAuditSummary(qa.summary,qa))+'</div>';}}
 var prn=0;(sr.files||[]).forEach(function(f){var p=f.prunedElements||{};Object.keys(p).forEach(function(k){prn+=p[k]||0;});});h+='<div style="margin-top:18px"><b>Защита сайта</b><div class="kv"><span>Фрагментов вне сокращения</span><b>'+(sr.protectedUnits||0)+'</b></div>'+(prn?'<div class="kv"><span>Убрано опустевшей разметки</span><b>'+prn+'</b></div>':'')+'<div class="kv"><span>Откатов файлов</span><b>'+((sr.totals&&sr.totals.filesRolledBack)||0)+'</b></div><div class="kv"><span>Изображений изменено</span><b>0</b></div><div class="kv"><span>Защищённых файлов и картинок сверено</span><b>'+((sr.integrity&&sr.integrity.checked)||0)+'</b></div></div>';
@@ -441,4 +500,4 @@ function settingsPage(o) {
 </div></form>`);
 }
 
-module.exports = { layout, loginPage, uploadPage, shortenPage, jobPage, settingsPage };
+module.exports = { layout, loginPage, uploadPage, shortenPage, adaptPage, jobPage, settingsPage, formFactorField, verticalSection };

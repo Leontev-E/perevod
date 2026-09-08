@@ -55,7 +55,20 @@ function verticalDirective(params, brief) {
 // ---- eligibility ----------------------------------------------------------------
 // Numbers-with-meaning that must not be touched: prices, discounts, stock,
 // countdowns. Mirrors shortenPolicy's commercial-value guard.
-const COMMERCIAL_RE = /(?:\d[\d\s.,]*\s?%|\b\d{1,2}\s*:\s*\d{2}\b|[$€£¥₽₴₸₺₾₹₫₦₱]\s*\d|\d\s*(?:[$€£¥₽₴₸₺₾₹₫₦₱]|USD|EUR|RUB|UAH|KZT|UZS|TRY|PLN|RON|BGN|GEL|AMD|AZN|MDL|KGS|TJS|zł|lei|лв|сом|сум|руб))/iu;
+const COMMERCIAL_RE = /(?:\d[\d\s.,]*\s?%|\b\d{1,2}\s*:\s*\d{2}\b|[$€£¥₽₴₸₺₾₹₫₦₱]\s*\d|\d\s*(?:[$€£¥₽₴₸₺₾₹₫₦₱]|USD|EUR|RUB|UAH|KZT|UZS|TRY|PLN|RON|BGN|GEL|AMD|AZN|MDL|KGS|TJS|zł|lei|лв|сом|сум|руб))/giu;
+
+// A price tag, a discount badge or a countdown is a VALUE: strip the commercial
+// tokens and almost nothing is left. A headline that merely mentions the
+// discount ("Скидка 50% на крем") is ordinary copy and must stay adaptable —
+// the first version of this guard rejected every short fragment containing a
+// percentage, so page titles, meta descriptions and alt texts kept the old
+// vertical (measured 2026-09-08).
+function isCommercialValue(text) {
+  COMMERCIAL_RE.lastIndex = 0;
+  if (!COMMERCIAL_RE.test(text)) return false;
+  COMMERCIAL_RE.lastIndex = 0;
+  return wordCount(String(text).replace(COMMERCIAL_RE, ' ')) < 3;
+}
 const PROTECTED_CTX_RE = /^(?:input|select|option|textarea)(?:\[|$)/i;
 
 // A fragment whose words all live INSIDE placeholders/markup/URLs ("{{price}}",
@@ -71,7 +84,7 @@ function isEligibleUnit(unit) {
   if (!hasProseWords(text)) return false;                     // no words of its own
   if (u.notranslate || u.protected) return false;
   if (PROTECTED_CTX_RE.test(String(u.ctx || ''))) return false; // form controls
-  if (COMMERCIAL_RE.test(text) && text.length < 80) return false; // "-50%", "990 руб", timers
+  if (isCommercialValue(text)) return false;                   // "-50%", "990 руб", таймеры
   return true;
 }
 
@@ -141,6 +154,33 @@ function applyVerticalRewrites(units, items) {
 }
 
 // ---- residue -----------------------------------------------------------------------
+// Words that describe illness in general and stay true for ANY vertical. Asked
+// for "stems of the old topic", a model reliably volunteers one or two of them
+// ("боль", "pain"), and each one makes every page report residue of a topic it
+// no longer mentions — the report then cries wolf on a clean job (measured
+// 2026-09-08: a varicose-veins page flagged for the word "боль"). The prompt
+// already asks for specific terms; this is the deterministic half of that rule.
+const GENERIC_HEALTH_STEMS = new Set([
+  // ru
+  'боль', 'боли', 'болев', 'болезн', 'больн', 'здоров', 'врач', 'доктор', 'лечен', 'лечени',
+  'терап', 'симптом', 'организм', 'самочувств', 'препарат', 'средств', 'проблем', 'дискомфорт',
+  'возраст', 'жизн', 'эффект', 'результат', 'курс', 'недуг',
+  // en
+  'pain', 'health', 'doctor', 'treatment', 'disease', 'symptom', 'body', 'illness',
+  'remedy', 'medicine', 'problem', 'discomfort', 'age', 'life', 'effect', 'result',
+  // pl / ro / es / it / de / tr
+  'ból', 'bol', 'zdrow', 'lekarz', 'leczen', 'objaw', 'organizm',
+  'durere', 'sănăt', 'sanat', 'medic', 'tratament', 'simptom',
+  'dolor', 'salud', 'médico', 'tratamiento', 'síntoma', 'sintoma', 'organismo',
+  'dolore', 'salute', 'trattamento', 'sintomo',
+  'schmerz', 'gesund', 'arzt', 'behandlung', 'körper', 'korper',
+  'ağrı', 'agri', 'sağlık', 'saglik', 'tedavi', 'semptom', 'vücut', 'vucut',
+]);
+
+function isGenericHealthTerm(term) {
+  return GENERIC_HEALTH_STEMS.has(String(term || '').trim().toLowerCase());
+}
+
 // Old-vertical terms are matched as word STEMS (Slavic inflection: "сустав"
 // matches "суставов"/"суставах"), case-insensitively, with a Unicode boundary
 // on the left only.
@@ -157,7 +197,7 @@ function compileTerms(terms) {
   const seen = new Set();
   for (const t of Array.isArray(terms) ? terms : []) {
     const key = String(t || '').trim().toLowerCase();
-    if (!key || seen.has(key)) continue;
+    if (!key || seen.has(key) || isGenericHealthTerm(key)) continue;
     seen.add(key);
     const re = stemRegex(key);
     if (re) out.push({ term: key, re });
@@ -183,6 +223,38 @@ function scanVerticalResidue(texts, terms, { allow = [] } = {}) {
   return { residue: hits.length, hits, rules: compiled.length };
 }
 
+// A brand can name the old vertical itself («Здоровье суставов» on a joints
+// page). Translating the topic around it leaves the page contradicting its own
+// product name, so the rename is enforced deterministically once the model has
+// chosen the new name — every occurrence, in every fragment, identically.
+function renameOffer(map, units, oldNames, newName) {
+  const target = String(newName || '').trim();
+  const names = [...new Set((Array.isArray(oldNames) ? oldNames : [])
+    .map(n => String(n || '').trim())
+    .filter(n => n.length >= 4 && n.toLocaleLowerCase() !== target.toLocaleLowerCase()))]
+    .sort((a, b) => b.length - a.length);
+  if (!target || !names.length) return { hits: 0, names: [] };
+  const patterns = names.map(name => {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    try { return new RegExp(`(?<![\\p{L}\\p{N}])${esc}(?![\\p{L}\\p{N}])`, 'giu'); }
+    catch { return new RegExp(esc, 'gi'); }
+  });
+  let hits = 0;
+  for (const unit of units || []) {
+    const current = Object.prototype.hasOwnProperty.call(map, unit.gid) ? map[unit.gid] : unit.text;
+    if (typeof current !== 'string' || !current) continue;
+    let next = current;
+    for (const re of patterns) next = next.replace(re, target);
+    if (next === current) continue;
+    // The same gate as any other rewrite: placeholders, markup and links intact.
+    const check = validateVerticalRewrite({ text: current }, next);
+    if (!check.ok || check.unchanged) continue;
+    map[unit.gid] = check.text;
+    hits++;
+  }
+  return { hits, names };
+}
+
 // Sign-off gate: unresolved old-vertical residue or an adaptation that never
 // ran means a human must look before the page ships.
 function enforceVerticalSignoff(signoff, report) {
@@ -201,7 +273,7 @@ function enforceVerticalSignoff(signoff, report) {
 
 module.exports = {
   parseVerticalParams, verticalEnabled, verticalDirective,
-  isEligibleUnit, hasProseWords, validateVerticalRewrite, applyVerticalRewrites,
-  scanVerticalResidue, compileTerms, enforceVerticalSignoff, wordCount,
+  isEligibleUnit, hasProseWords, isCommercialValue, validateVerticalRewrite, applyVerticalRewrites,
+  scanVerticalResidue, compileTerms, enforceVerticalSignoff, wordCount, isGenericHealthTerm, renameOffer,
   NOTES_MAX, NAME_MAX,
 };

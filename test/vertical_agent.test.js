@@ -93,3 +93,44 @@ test('the rewrite system prompt carries the brief, the language and the invarian
   assert.match(sys, /KIEPHP<n>ENDK/);
   assert.match(sys, /"doNotUse":\["сустав"\]/);
 });
+
+test('a topic-carrying brand is renamed in the fragments the model kept, too', async () => {
+  const brief = {
+    oldVertical: 'боли в суставах', newVertical: 'варикоз', sourceLanguage: 'Russian', productSummary: 'спрей',
+    conceptMap: [{ from: 'сустав', to: 'вена' }], oldTerms: ['сустав'], newTerms: ['вен'], keyBenefits: ['снимает тяжесть в ногах'],
+    expertSpecialty: 'флеболог', testimonialOutcomes: [], cautions: [],
+    newOfferName: 'Здоровье вен', oldOfferNames: ['Здоровье суставов'],
+  };
+  const units = [
+    { gid: 'g1', text: 'Крем «Здоровье суставов» от боли', ctx: 'h1', sec: 1 },
+    { gid: 'g2', text: '«Здоровье суставов» — скидка 50%', ctx: 'title', sec: 1 },
+  ];
+  await withAi({
+    useCloserouter: () => true,
+    creditsExhausted: () => false,
+    // The model rewrites the first fragment and keeps the title untouched.
+    toolCall: async ({ user }) => {
+      const ids = [...user.matchAll(/"id":"([^"]+)"/g)].map(m => m[1]);
+      return { obj: { rewrites: ids.map(id => (id === 'g1'
+        ? { id, action: 'rewrite', text: 'Спрей «Здоровье вен» от варикоза' }
+        : { id, action: 'keep', text: '' })) } };
+    },
+  }, async () => {
+    const { map, report } = await agent.adaptUnits(units, params, brief, () => {});
+    assert.equal(map.g1, 'Спрей «Здоровье вен» от варикоза');
+    assert.equal(map.g2, '«Здоровье вен» — скидка 50%', 'the kept fragment still gets the new brand');
+    assert.deepEqual(report.renamedOffer, { from: ['Здоровье суставов'], to: 'Здоровье вен', hits: 1 });
+  });
+});
+
+test('the brief asks for a new name only when the current one carries the topic', () => {
+  const withNames = agent.briefPrompt(['x'], params, { offerNames: ['Здоровье суставов'] });
+  assert.match(withNames, /newOfferName/);
+  assert.match(withNames, /Здоровье суставов/);
+  assert.match(withNames, /topic-neutral, return an empty newOfferName/);
+
+  const renaming = agent.rewriteSystem({ ...{ oldVertical: 'a', newVertical: 'b', sourceLanguage: 'Russian', conceptMap: [], oldTerms: [], keyBenefits: [] }, newOfferName: 'Здоровье вен', oldOfferNames: ['Здоровье суставов'] }, params);
+  assert.match(renaming, /renamed to "Здоровье вен"/);
+  const keeping = agent.rewriteSystem({ oldVertical: 'a', newVertical: 'b', sourceLanguage: 'Russian', conceptMap: [], oldTerms: [], keyBenefits: [] }, params);
+  assert.match(keeping, /the brand stays exactly as it is/);
+});

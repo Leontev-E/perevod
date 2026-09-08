@@ -10,7 +10,9 @@ test('upload page exposes an optional offer form-factor input with common sugges
   const html = ui.uploadPage({ hasKey: true });
 
   assert.match(html, /name="offerForm"/);
-  assert.match(html, /list="offer-form-options"/);
+  // The datalist id is per-form ("tr-"/"ad-"): the translation form and the
+  // offer-adaptation form both render this field on their own pages.
+  assert.match(html, /list="[a-z]+-offer-form-options"/);
   assert.match(html, /value="гель"/i);
   assert.match(html, /value="капсулы"/i);
   assert.match(html, /value="свечи"/i);

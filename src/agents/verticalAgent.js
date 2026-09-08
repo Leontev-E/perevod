@@ -14,12 +14,12 @@ const ai = require('../ai');
 const lessons = require('../lessons');
 const { langDirective } = require('../util/lang');
 const {
-  isEligibleUnit, applyVerticalRewrites, scanVerticalResidue, verticalEnabled,
+  isEligibleUnit, applyVerticalRewrites, scanVerticalResidue, verticalEnabled, isGenericHealthTerm, renameOffer,
 } = require('../vertical');
 
 const BRIEF_SCHEMA = {
   type: 'object', additionalProperties: false,
-  required: ['oldVertical', 'newVertical', 'sourceLanguage', 'productSummary', 'audience', 'keyBenefits', 'conceptMap', 'oldTerms', 'newTerms', 'expertSpecialty', 'testimonialOutcomes', 'cautions'],
+  required: ['oldVertical', 'newVertical', 'sourceLanguage', 'productSummary', 'audience', 'keyBenefits', 'conceptMap', 'oldTerms', 'newTerms', 'expertSpecialty', 'testimonialOutcomes', 'cautions', 'newOfferName'],
   properties: {
     oldVertical: { type: 'string', description: 'The health topic the page currently sells, in the page language (e.g. "боли в суставах").' },
     newVertical: { type: 'string', description: 'The new topic, in the page language.' },
@@ -35,6 +35,7 @@ const BRIEF_SCHEMA = {
     expertSpecialty: { type: 'string', description: 'The expert specialty that fits the new topic (e.g. cardiologist instead of rheumatologist).' },
     testimonialOutcomes: { type: 'array', items: { type: 'string' }, description: '4-6 realistic outcomes reviewers describe for the new topic.' },
     cautions: { type: 'array', items: { type: 'string' }, description: 'Things NOT to claim/invent for the new topic.' },
+    newOfferName: { type: 'string', description: 'ONLY when the product name itself names the OLD topic (e.g. "Здоровье суставов" on a joints page): a new name in the SAME style and language for the new topic. Empty string when the current name is topic-neutral and can stay.' },
   },
 };
 
@@ -75,6 +76,7 @@ Fill the tool exactly. Rules:
 - oldTerms are lowercase word stems (not full inflected words) so inflections match; include the disease, organ, symptoms and any old-topic slang. Do NOT include generic words (health, pain, doctor, treatment).
 - Do not invent certifications, clinical trials, exact percentages or dosages the page did not have; list such temptations in cautions.
 - Keep the same persuasion style the page already uses.
+${(o.offerNames && o.offerNames.length) ? `- The advertised product is called ${JSON.stringify(o.offerNames)}. If that name itself names the OLD topic (e.g. "Здоровье суставов" on a joints page), propose newOfferName: a name in the SAME language and style for the NEW topic. If the name is topic-neutral, return an empty newOfferName — a brand is not renamed for no reason.` : '- newOfferName: empty unless the product name visibly names the old topic.'}
 Fragments (page order): ${JSON.stringify(fragments)}`;
 }
 
@@ -85,7 +87,10 @@ function normalizeBrief(obj, params) {
   const pairs = (Array.isArray(obj.conceptMap) ? obj.conceptMap : [])
     .map(p => ({ from: str(p && p.from, 160), to: str(p && p.to, 160) }))
     .filter(p => p.from && p.to && p.from.toLowerCase() !== p.to.toLowerCase()).slice(0, 60);
-  const oldTerms = [...new Set(arr(obj.oldTerms, 60).map(t => t.toLowerCase()).filter(t => t.length >= 3))];
+  // A generic word ('боль', 'pain') is true for every vertical: banning it in
+  // the prompt makes the copy awkward and flags residue on a clean page.
+  const oldTerms = [...new Set(arr(obj.oldTerms, 60).map(t => t.toLowerCase())
+    .filter(t => t.length >= 3 && !isGenericHealthTerm(t)))];
   const brief = {
     oldVertical: str(obj.oldVertical, 160) || params.verticalFrom || '',
     newVertical: str(obj.newVertical, 160) || params.verticalTo,
@@ -99,6 +104,8 @@ function normalizeBrief(obj, params) {
     expertSpecialty: str(obj.expertSpecialty, 120),
     testimonialOutcomes: arr(obj.testimonialOutcomes, 8),
     cautions: arr(obj.cautions, 10),
+    newOfferName: str(obj.newOfferName, 120),
+    oldOfferNames: [],
   };
   const usable = brief.newVertical && (brief.conceptMap.length >= 3 || brief.keyBenefits.length >= 3);
   return usable ? brief : null;
@@ -106,6 +113,7 @@ function normalizeBrief(obj, params) {
 
 async function buildVerticalBrief(allUnitTexts, params, opts) {
   if (!verticalEnabled(params)) return null;
+  const offerNames = (opts && Array.isArray(opts.offerNames)) ? opts.offerNames : [];
   const fragments = uniqueFragments(allUnitTexts);
   if (!fragments.length) return null;
   const prompt = briefPrompt(fragments, params, opts);
@@ -117,7 +125,7 @@ async function buildVerticalBrief(allUnitTexts, params, opts) {
       description: 'Emit the vertical re-targeting brief.', schema: BRIEF_SCHEMA, maxTokens: 8000, temperature: 0.2, timeoutMs: 300000, retries: 1,
     });
     const brief = r.stopReason === 'max_tokens' ? null : normalizeBrief(r.obj, params);
-    if (brief) return { ...brief, via: 'artifact' };
+    if (brief) return { ...brief, oldOfferNames: offerNames, via: 'artifact' };
   } catch { /* next leg */ }
   try {
     const r = await ai.gptToolJson({
@@ -125,12 +133,12 @@ async function buildVerticalBrief(allUnitTexts, params, opts) {
       description: 'Emit the vertical re-targeting brief.', schema: BRIEF_SCHEMA, model: 'gptStrong', effort: 'medium', retries: 1, timeoutMs: 300000,
     });
     const brief = normalizeBrief(r.obj, params);
-    if (brief) return { ...brief, via: 'gpt' };
+    if (brief) return { ...brief, oldOfferNames: offerNames, via: 'gpt' };
   } catch { /* next leg */ }
   try {
     const r = await ai.orchestrateJson({ instructions: PERSONA + ' Return strict JSON with exactly these keys: ' + Object.keys(BRIEF_SCHEMA.properties).join(', ') + '.', input: prompt, effort: 'medium', schema: BRIEF_SCHEMA });
     const brief = normalizeBrief(r.obj, params);
-    if (brief) return { ...brief, via: r.via || 'orchestrator' };
+    if (brief) return { ...brief, oldOfferNames: offerNames, via: r.via || 'orchestrator' };
   } catch { /* unavailable */ }
   return null;
 }
@@ -146,7 +154,8 @@ async function oldTermsInLanguage(brief, language) {
       effort: 'low', schema: { type: 'object', required: ['terms'], properties: { terms: { type: 'array', items: { type: 'string' } } } },
     });
     const list = (r.obj && Array.isArray(r.obj.terms)) ? r.obj.terms : [];
-    return [...new Set(list.map(t => String(t || '').trim().toLowerCase()).filter(t => t.length >= 3))].slice(0, 80);
+    return [...new Set(list.map(t => String(t || '').trim().toLowerCase())
+      .filter(t => t.length >= 3 && !isGenericHealthTerm(t)))].slice(0, 80);
   } catch { return []; }
 }
 
@@ -158,7 +167,10 @@ function rewriteSystem(brief, params) {
     `TASK: rewrite the given fragments of the page so the page sells a product for "${b.newVertical || params.verticalTo}" instead of "${b.oldVertical || params.verticalFrom || 'its current topic'}".`,
     `LANGUAGE: write in the page's own language (${b.sourceLanguage || 'the language of the fragments'}). Never translate.`,
     'WHAT CHANGES: the problem and its symptoms, the affected organ/body part, the mechanism of action, benefits, comparisons, the expert\'s specialty and arguments, what reviewers suffered from and what changed for them, article/headline angles, image captions and alt texts about the old topic.',
-    'WHAT STAYS: the page structure and the role of every fragment (a headline stays a headline of the same punch, a review stays a review of the same length and voice), the persuasion sequence, the product/brand name, ALL prices, discounts, quantities, timers, delivery/guarantee terms, personal names, cities, dates, phone numbers, CTA wording that is topic-neutral, KIEPHP<n>ENDK tokens, {placeholders}, HTML tags/entities, URLs.',
+    b.newOfferName
+      ? `PRODUCT NAME: the brand ${JSON.stringify(b.oldOfferNames || [])} names the OLD topic, so it is renamed to "${b.newOfferName}" — use that name in EVERY fragment, keeping the surrounding typography (quotes, capitalization) exactly as it was.`
+      : 'PRODUCT NAME: the brand stays exactly as it is — never rename it.',
+    'WHAT STAYS: the page structure and the role of every fragment (a headline stays a headline of the same punch, a review stays a review of the same length and voice), the persuasion sequence, ALL prices, discounts, quantities, timers, delivery/guarantee terms, personal names, cities, dates, phone numbers, CTA wording that is topic-neutral, KIEPHP<n>ENDK tokens, {placeholders}, HTML tags/entities, URLs.',
     'LENGTH: each rewritten fragment keeps roughly the same length as the original (±30%); never shorten a paragraph into a sentence or pad a sentence into a paragraph.',
     'HONESTY OF FORM: do not invent certifications, clinical trial numbers, dosages, ingredient percentages or medical instructions that were not in the source; adapt what is there. When a fragment has no old-topic content (a CTA, a form label, a legal line, a name) return action "keep".',
     'CONSISTENCY: use the brief below verbatim — one product story, one expert specialty, the same key benefits and the same vocabulary across every batch.',
@@ -262,6 +274,15 @@ async function adaptUnits(units, params, brief, onProgress) {
     done++;
     if (onProgress) onProgress({ type: 'progress', msg: `смена вертикали: батч ${done}/${batches.length} (переписано ${applied.stats.rewritten}, без изменений ${applied.stats.kept})` });
   })));
+
+  // A brand that names the old topic is renamed everywhere, deterministically:
+  // the model applies it inside the fragments it rewrites, and this catches the
+  // ones it kept (a title, a footer, a review that needed no other change).
+  if (brief.newOfferName && (brief.oldOfferNames || []).length) {
+    const renamed = renameOffer(repMap, reps, brief.oldOfferNames, brief.newOfferName);
+    report.renamedOffer = { from: renamed.names, to: brief.newOfferName, hits: renamed.hits };
+    if (renamed.hits && onProgress) onProgress({ type: 'progress', msg: `Оффер переименован: ${renamed.names.join(', ')} → ${brief.newOfferName} (${renamed.hits} фрагм.)` });
+  }
 
   // Residue: old-topic stems still present in the adapted + kept copy.
   const current = {};

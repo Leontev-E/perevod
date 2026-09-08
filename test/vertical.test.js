@@ -46,6 +46,16 @@ test('commercial values, form controls and wordless fragments are never rewritte
   assert.equal(vertical.isEligibleUnit({ text: 'Ваше имя', ctx: 'input[placeholder]' }), false);
   assert.equal(vertical.isEligibleUnit({ text: '{{price}}', ctx: 'span' }), false);
   assert.equal(vertical.isEligibleUnit({ text: 'Здоровые суставы', ctx: 'img[alt]' }), true);
+
+  // A price tag is a value; a headline that merely mentions the discount is
+  // copy. The first version of this guard rejected every short fragment with a
+  // percentage in it, so titles, meta descriptions and alt texts kept the old
+  // vertical (measured 2026-09-08).
+  assert.equal(vertical.isEligibleUnit({ text: 'Крем «Здоровье суставов» — скидка 50%', ctx: 'title' }), true);
+  assert.equal(vertical.isEligibleUnit({ text: 'Скидка 50% на крем', ctx: 'img[alt]' }), true);
+  assert.equal(vertical.isEligibleUnit({ text: 'Купите крем со скидкой 50% всего за 1990 рублей', ctx: 'meta[content]' }), true);
+  assert.equal(vertical.isCommercialValue('3980 руб.'), true);
+  assert.equal(vertical.isCommercialValue('Скидка 50% на крем'), false);
 });
 
 test('a rewrite is accepted only when placeholders, markup, links and length survive', () => {
@@ -81,6 +91,16 @@ test('old-topic residue is found by stem, case-insensitively, and reported for s
   assert.equal(vertical.scanVerticalResidue(['Давление'], []).residue, 0);
   assert.equal(vertical.scanVerticalResidue(['гипертония'], ['гипертон'], { allow: ['гипертон'] }).residue, 0);
 
+  // A word that is true for every vertical must never count as residue: asked
+  // for old-topic stems a model volunteers "боль"/"pain", and a varicose-veins
+  // page was then flagged for still mentioning pain (measured 2026-09-08).
+  assert.equal(vertical.isGenericHealthTerm('Боль'), true);
+  assert.equal(vertical.isGenericHealthTerm('pain'), true);
+  assert.equal(vertical.isGenericHealthTerm('сустав'), false);
+  const generic = vertical.scanVerticalResidue({ a: 'боль в ногах прошла', b: 'больные суставы' }, ['боль', 'сустав']);
+  assert.equal(generic.rules, 1, 'only the specific stem survives');
+  assert.deepEqual(generic.hits.map(h => h.gid), ['b']);
+
   const ok = vertical.enforceVerticalSignoff({ verdict: 'ok', message: 'fine' }, { enabled: true, unresolved: 0, rejected: 0, eligible: 50 });
   assert.equal(ok.verdict, 'ok');
   const review = vertical.enforceVerticalSignoff({ verdict: 'ok', message: 'fine' }, { enabled: true, unresolved: 3 });
@@ -88,4 +108,27 @@ test('old-topic residue is found by stem, case-insensitively, and reported for s
   assert.match(review.message, /старой вертикали: 3/);
   assert.equal(vertical.enforceVerticalSignoff({ verdict: 'ok', message: '' }, { enabled: true, unavailable: true }).verdict, 'review');
   assert.equal(vertical.enforceVerticalSignoff({ verdict: 'ok', message: '' }, { enabled: false }).verdict, 'ok');
+});
+
+test('a brand that names the old vertical is renamed everywhere, through the same gate', () => {
+  // «Здоровье суставов» on a joints page: rewriting the topic around the brand
+  // leaves the page contradicting its own product name (measured 2026-09-08).
+  const units = [
+    { gid: 'a', text: 'Крем «Здоровье суставов» от боли' },
+    { gid: 'b', text: 'Закажите Здоровье суставов сегодня' },
+    { gid: 'c', text: 'Отзывы покупателей' },
+    { gid: 'd', text: 'Здоровье суставовский' },
+  ];
+  const map = Object.fromEntries(units.map(u => [u.gid, u.text]));
+  const r = vertical.renameOffer(map, units, ['Здоровье суставов'], 'Здоровье вен');
+  assert.equal(r.hits, 2);
+  assert.equal(map.a, 'Крем «Здоровье вен» от боли');
+  assert.equal(map.b, 'Закажите Здоровье вен сегодня');
+  assert.equal(map.c, 'Отзывы покупателей');
+  assert.equal(map.d, 'Здоровье суставовский', 'only a standalone occurrence is renamed');
+
+  // Nothing to do without a new name, and a name equal to the old one is a no-op.
+  assert.equal(vertical.renameOffer({}, units, ['Здоровье суставов'], '').hits, 0);
+  assert.equal(vertical.renameOffer({}, units, ['Здоровье суставов'], 'здоровье суставов').hits, 0);
+  assert.equal(vertical.renameOffer({}, units, ['ok'], 'X').hits, 0, 'a 2-letter "brand" is too risky to blind-replace');
 });
