@@ -10,7 +10,9 @@ const { makeFileProcessor } = require('./extract');
 const { compareStructure } = require('./verify/structure');
 const { renderCheck, compareRenders } = require('./verify/render');
 const geoforms = require('./geoforms');
-const kie = require('./kie');
+const ai = require('./ai');
+const verticalAgent = require('./agents/verticalAgent');
+const { verticalEnabled, scanVerticalResidue, enforceVerticalSignoff } = require('./vertical');
 const { applyDiscount, normalizePromoFree } = require('./discount');
 const { applyPriceConsistency, verifyPriceFiles, enforcePriceSignoff } = require('./priceConsistency');
 const { adaptJsPromo } = require('./agents/jsPromo');
@@ -56,13 +58,20 @@ async function runJob(job) {
     stopHeartbeat = jobsStore.startHeartbeat(id);
 
     // Provider preflight. Every localization step here is a model call; with an
-    // empty kie.ai balance they all come back as "the model said nothing" and the
-    // job would spend an hour to hand back the source archive untouched. Costs
-    // no tokens, and an unreachable probe never blocks a paid account.
-    const budget = await kie.checkBudget();
+    // empty balance they all come back as "the model said nothing" and the job
+    // would spend an hour to hand back the source archive untouched. Costs no
+    // tokens, and an unreachable probe never blocks a paid account.
+    const budget = await ai.checkBudget();
     if (!budget.ok) throw new Error(budget.message);
-    if (budget.balance != null && budget.balance < 5) {
-      log(id, 'warn', `Баланс kie.ai низкий: ${budget.balance.toFixed(2)}. Перевод может оборваться на середине.`);
+    if (budget.balance != null && budget.balance < 1) {
+      log(id, 'warn', `Баланс ИИ-провайдера низкий: ${budget.balance.toFixed(2)}. Перевод может оборваться на середине.`);
+    }
+    // Images are edited on kie.ai. Without a key or credits there the image
+    // stage is skipped up front — one honest line instead of a failure per file.
+    if (job.params.translateImages !== false) {
+      const ib = await ai.checkImageBudget();
+      if (ib.missing) { log(id, 'warn', 'Ключ kie.ai не задан — картинки останутся без изменений (текст переводится полностью).'); job.params.translateImages = false; }
+      else if (ib.ok === false) { log(id, 'warn', `На kie.ai нет кредитов${typeof ib.balance === 'number' ? ' (баланс ' + ib.balance.toFixed(2) + ')' : ''} — картинки останутся без изменений (текст переводится полностью).`); job.params.translateImages = false; }
     }
 
     log(id, 'step', 'Распаковка архива…');
@@ -131,7 +140,37 @@ async function runJob(job) {
       throw new Error('В архиве не найдено переводимого контента.');
     }
 
-    // ---- 3. localization brief + whole-site context artifact (Opus 4.8) ----
+    // ---- 2.5 change of vertical (optional) ----
+    // The copy is re-targeted to the new health topic IN THE SOURCE LANGUAGE
+    // first, so the translator then works on a page that already tells the new
+    // story; consistency comes from one whole-page brief shared by every batch.
+    let verticalBrief = null;
+    let verticalMap = {};
+    report.vertical = { enabled: false };
+    if (verticalEnabled(job.params)) {
+      log(id, 'step', `Меняем вертикаль: ${job.params.verticalFrom || 'текущая тема'} → ${job.params.verticalTo}…`);
+      try { verticalBrief = await verticalAgent.buildVerticalBrief(allUnits.map(u => u.text), job.params, { targetLanguage: job.params.language }); }
+      catch { verticalBrief = null; }
+      if (!verticalBrief) {
+        report.vertical = { enabled: true, unavailable: true, from: job.params.verticalFrom, to: job.params.verticalTo };
+        log(id, 'warn', 'Смена вертикали: ИИ-анализ страницы не ответил — переводим как есть, архив будет помечен для проверки.');
+      } else {
+        log(id, 'progress', `Вертикаль: ${verticalBrief.oldVertical || '?'} → ${verticalBrief.newVertical}; понятий в карте: ${(verticalBrief.conceptMap || []).length}, стоп-слов старой темы: ${(verticalBrief.oldTerms || []).length}${verticalBrief.expertSpecialty ? ', эксперт: ' + verticalBrief.expertSpecialty : ''}`);
+        const adapted = await verticalAgent.adaptUnits(allUnits, job.params, verticalBrief, (ev) => log(id, ev.type, ev.msg));
+        verticalMap = adapted.map || {};
+        for (const u of allUnits) if (verticalMap[u.gid] != null) u.text = verticalMap[u.gid];
+        for (const pf of perFile) for (const u of pf.units) if (verticalMap[u.gid] != null) u.text = verticalMap[u.gid];
+        report.vertical = {
+          ...adapted.report, from: verticalBrief.oldVertical || job.params.verticalFrom, to: verticalBrief.newVertical,
+          expertSpecialty: verticalBrief.expertSpecialty, keyBenefits: verticalBrief.keyBenefits, via: verticalBrief.via,
+        };
+        log(id, 'progress', `Смена вертикали: переписано ${adapted.report.rewritten} фрагм., без изменений ${adapted.report.kept}, отклонено защитой ${adapted.report.rejected}${adapted.report.unresolved ? ', остаток старой темы: ' + adapted.report.unresolved : ', остатков старой темы нет'}`);
+        // Stems of the old topic in the TARGET language, for the post-translation check.
+        try { verticalBrief.oldTermsTarget = await verticalAgent.oldTermsInLanguage(verticalBrief, job.params.language); } catch { verticalBrief.oldTermsTarget = []; }
+      }
+    }
+
+    // ---- 3. localization brief + whole-site context artifact ----
     log(id, 'step', 'Изучаем весь лендинг и готовим план перевода…');
     const allUnitTexts = allUnits.map(u => u.text);
     const imageNames = imageFiles.map(f => path.basename(f.relpath));
@@ -141,6 +180,8 @@ async function runJob(job) {
       : 'План: базовый бриф (единый контекст недоступен — работаем как раньше)');
     const pricingMode = computePricingMode(job.params);
     brief.pricingMode = pricingMode;
+    if (verticalBrief) brief.vertical = verticalBrief;
+    if (brief.pageSummary) log(id, 'progress', `О чём страница: ${String(brief.pageSummary).slice(0, 220)}`);
     if (!brief.localeRules) brief.localeRules = {};
     if (!brief.localeRules.phonePrefix) brief.localeRules.phonePrefix = dialCode(job.params.country);
     if (brief.sourceLanguageGuess) log(id, 'progress', `Исходный язык (оценка): ${brief.sourceLanguageGuess}`);
@@ -163,33 +204,40 @@ async function runJob(job) {
     job.brief = brief;
 
     // ---- 4. translate all text ----
-    // Quality mode: run the MAIN batch translation on the strongest tier. Both
-    // families are wired: the Claude quality model when that endpoint is alive,
-    // and a stronger GPT model with higher reasoning effort otherwise — without
-    // the GPT half, quality mode did nothing at all while Claude was down.
+    // Quality mode. On closerouter the main tier is already the best
+    // translator available for this content, so the mode adds an independent
+    // second review of every file on the strong tier after the native-editor
+    // pass. On the kie path it keeps its old meaning: the main batch translation
+    // moves to the stronger GPT model with higher reasoning effort.
     if (job.params.qualityMode || cfg.qualityModeDefault) {
-      job.params.qualityModel = cfg.kie.claudeQualityModel;
-      job.params.qualityGptModel = cfg.kie.gptQualityModel;
-      job.params.qualityEffort = cfg.kie.gptQualityEffort;
-      log(id, 'progress', 'Режим качества: усиленный перевод');
+      job.params.qualityMode = true;
+      if (!ai.useCloserouter()) {
+        job.params.qualityModel = cfg.kie.claudeQualityModel;
+        job.params.qualityGptModel = cfg.kie.gptQualityModel;
+        job.params.qualityEffort = cfg.kie.gptQualityEffort;
+      }
+      log(id, 'progress', 'Режим качества: двойная вычитка (второй редактор на сильной модели)');
     }
     log(id, 'step', 'Переводим и локализуем тексты под ГЕО…');
     const { translations, missing, halted } = await textAgent.translateUnits(allUnits, job.params, brief, (ev) => log(id, ev.type, ev.msg));
     if (missing.length) log(id, 'warn', `Не переведено фрагментов: ${missing.length} (оставлены как есть)`);
+    // A fragment the vertical pass rewrote but the translator missed still
+    // ships in the NEW topic (source language) rather than the old one.
+    for (const gid of Object.keys(verticalMap)) if (translations[gid] == null) translations[gid] = verticalMap[gid];
 
     // The one invariant this tool exists for: the copy must actually be
     // translated. A few stubborn fragments are normal and get flagged for
     // review; losing a sixth of the page means the provider failed, and shipping
     // that as a finished archive is worse than failing loudly.
     const missRatio = allUnits.length ? missing.length / allUnits.length : 0;
-    if (halted === 'credits' || kie.creditsExhausted()) {
-      throw new Error(kie.creditsInsufficientMessage(null));
+    if (halted === 'credits' || ai.creditsExhausted()) {
+      throw new Error(ai.creditsInsufficientMessage(null));
     }
     if (missRatio > 0.15) {
       throw new Error(
         `Перевод не выполнен: ${missing.length} из ${allUnits.length} фрагментов остались на исходном языке — ` +
-        'ИИ-провайдер (kie.ai) не отвечал или отклонял запросы. Архив НЕ собран, чтобы не отдать вам ' +
-        'непереведённый лендинг. Проверьте баланс и статус kie.ai и запустите задание заново.'
+        'ИИ-провайдер не отвечал или отклонял запросы. Архив НЕ собран, чтобы не отдать вам ' +
+        'непереведённый лендинг. Проверьте баланс и статус провайдера в «Настройках» и запустите задание заново.'
       );
     }
 
@@ -260,6 +308,31 @@ async function runJob(job) {
         log(id, 'warn', `Проверка согласованности: TM-расхождений ${vc.tmViolations}, утечек бренда ${vc.offerLeaks}, остаток имён ${vc.glossaryResidue}, GEO ${vc.geoResidue} — см. отчёт`);
       } else {
         log(id, 'progress', `Проверка согласованности: чисто (уник. строк ${vc.uniqueSources}, TM-расхождений 0, утечек бренда 0)`);
+      }
+    }
+
+    // Vertical residue in the FINISHED copy: the translator may render an
+    // old-topic word the adapter kept, or the old topic may hide in a fragment
+    // the source-language scan could not see. Point repairs, then a count.
+    if (verticalBrief && Array.isArray(verticalBrief.oldTermsTarget) && verticalBrief.oldTermsTarget.length) {
+      try {
+        const scan = scanVerticalResidue(translations, verticalBrief.oldTermsTarget);
+        report.vertical.translatedResidueFound = scan.residue;
+        if (scan.hits.length) {
+          const frags = scan.hits.slice(0, 240).map(h => ({ id: h.gid, text: translations[h.gid] }));
+          const { improved } = await verticalAgent.repairTranslatedResidue(frags, job.params, verticalBrief, job.params.language);
+          for (const gid of Object.keys(improved)) translations[gid] = improved[gid];
+          const after = scanVerticalResidue(translations, verticalBrief.oldTermsTarget);
+          report.vertical.translatedRepaired = Math.max(0, scan.residue - after.residue);
+          report.vertical.unresolved = after.residue;
+          report.vertical.residueItems = after.hits.slice(0, 40).map(h => ({ term: h.term, text: String(translations[h.gid] || '').slice(0, 160) }));
+          log(id, after.residue ? 'warn' : 'progress', `Вертикаль в переводе: найдено ${scan.residue} упоминаний старой темы, исправлено ${report.vertical.translatedRepaired}${after.residue ? ', осталось ' + after.residue + ' — см. отчёт' : ''}`);
+        } else {
+          report.vertical.unresolved = 0;
+          log(id, 'progress', `Вертикаль в переводе: упоминаний старой темы нет (${scan.rules} правил)`);
+        }
+      } catch (e) {
+        log(id, 'warn', `Проверка вертикали в переводе не выполнена: ${e.message}`);
       }
     }
 
@@ -473,8 +546,10 @@ async function runJob(job) {
       dateLocalization: report.dateLocalization || null,
       priceConsistency: report.priceConsistency || null
     };
+    summary.vertical = report.vertical || null;
     let signoff = await controller.finalSignoff(summary);
     signoff = enforceFormFactorSignoff(signoff, report.formFactor);
+    signoff = enforceVerticalSignoff(signoff, report.vertical);
     signoff = enforceGeoSignoff(signoff, report.geoPostflight);
     signoff = enforceDateSignoff(signoff, report.dateLocalization);
     signoff = enforcePriceSignoff(signoff, report.priceConsistency);
@@ -648,26 +723,34 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
     }
   }
 
-  // Orchestrator polish pass: rewrite the translated fragments to be natural,
-  // human, consistent (offer name, geo, no free/discount contradictions) and
-  // fully in the target language. Applied only if structure still holds.
-  if (changes.length) {
-    try {
-      const fragments = pf.units
-        .filter(u => map[u.id] != null)
-        .map(u => ({ id: u.id, src: String(u.text).slice(0, 300), cur: String(map[u.id]).slice(0, 300) }));
-      const { improved } = await controller.polishFile(pf.relpath, fragments, params, brief, brief.pricingMode);
-      const nImproved = Object.keys(improved).length;
-      if (nImproved) {
+  // Native-editor review: a senior native copywriter reads the WHOLE file's
+  // translated fragments in order (full text, next to the source) and fixes
+  // what does not read natively. Applied only if the structure still holds.
+  // Quality mode adds an independent second review on the strong tier.
+  if (changes.length && cfg.editorPass) {
+    const passes = params.qualityMode ? [{ strong: false }, { strong: true }] : [{ strong: false }];
+    let total = 0;
+    let skipped = false;
+    for (const pass of passes) {
+      try {
+        const fragments = pf.units
+          .filter(u => map[u.id] != null)
+          .map(u => ({ id: u.id, ctx: u.ctx, src: String(u.text), cur: String(map[u.id]) }));
+        const { improved, error } = await controller.reviewFile(pf.relpath, fragments, params, brief, brief.pricingMode, pass);
+        if (error) log(id, 'warn', `Редактор ${pf.relpath}: ${error}`);
+        const nImproved = Object.keys(improved).length;
+        if (!nImproved) continue;
         const trial = Object.assign({}, map);
         for (const k of Object.keys(improved)) trial[k] = improved[k];
         const reApplied = pf.processor.apply(trial);
         let ok = true;
         if (pf.type === 'html' || pf.type === 'php') ok = compareStructure(pf.originalText, reApplied.content, pf.type).ok;
-        if (ok) { applied = reApplied; Object.assign(map, improved); rec.controllerVerdict = `polished ${nImproved}`; log(id, 'file', `✎ ${pf.relpath}: доработали ${nImproved} фрагм.`); }
-        else { rec.controllerVerdict = 'polish-skipped-structure'; log(id, 'warn', `Polish ${pf.relpath} сломал бы структуру — пропущен`); }
-      } else { rec.controllerVerdict = 'ok'; }
-    } catch (e) { log(id, 'warn', `Polish ${pf.relpath}: ${e.message}`); }
+        if (ok) { applied = reApplied; Object.assign(map, improved); total += nImproved; }
+        else { skipped = true; log(id, 'warn', `Редактор ${pf.relpath}${pass.strong ? ' (второй)' : ''} сломал бы структуру — правки пропущены`); }
+      } catch (e) { log(id, 'warn', `Редактор ${pf.relpath}: ${e.message}`); }
+    }
+    if (total) { rec.controllerVerdict = `polished ${total}`; log(id, 'file', `✎ ${pf.relpath}: редактор улучшил ${total} фрагм.${params.qualityMode ? ' (две вычитки)' : ''}`); }
+    else rec.controllerVerdict = skipped ? 'polish-skipped-structure' : 'ok';
   }
 
   // Apply the buyer's discount to promo values the text pipeline can't see.
@@ -751,14 +834,21 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
   // It only touches explicit price slots and leaves ambiguous numbers for review.
   {
     const prices = applyPriceConsistency(applied.content, params);
-    if (prices.report.checked) {
-      const aggregate = report.priceConsistency || { enabled: true, checked: 0, changed: 0, currencySlots: 0, currencyChanged: 0, unresolved: 0, files: [] };
+    // A file whose only finding is a `currency: 'руб.'` key has checked === 0;
+    // the old guard skipped writing it, and the final verify then reported that
+    // same key as unresolved on every job (measured 2026-09-08).
+    if (prices.report.checked || prices.report.currencySlots || prices.report.dynamic) {
+      const aggregate = report.priceConsistency || { enabled: true, checked: 0, changed: 0, currencySlots: 0, currencyChanged: 0, dynamic: 0, unresolved: 0, files: [] };
       aggregate.enabled = true;
       aggregate.checked += prices.report.checked;
       aggregate.changed += prices.report.changed;
       aggregate.currencySlots += prices.report.currencySlots;
       aggregate.currencyChanged += prices.report.currencyChanged;
-      aggregate.unresolved += prices.report.ambiguous.length + prices.report.currencyChanged;
+      aggregate.dynamic = (aggregate.dynamic || 0) + prices.report.dynamic;
+      // An edit this pass APPLIED is not "unresolved" — only a slot it could not
+      // resolve is. The authoritative count is the raw-file verify after every
+      // downstream pass; this aggregate is only a per-file trace.
+      aggregate.unresolved += prices.report.ambiguous.length;
       if (prices.report.ambiguous.length) aggregate.files.push({ file: pf.relpath, ambiguous: prices.report.ambiguous.slice(0, 10) });
       report.priceConsistency = aggregate;
       rec.priceEdits = prices.report.changed;
@@ -823,7 +913,7 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
   // NEW offer package composited into the living scene (not just relabeled).
   let offerRefUrl = null;
   if (hasOfferPhoto) {
-    try { offerRefUrl = await kie.uploadBase64(offerPhotos[0], 'offerref.png', 'image/png', 'perevod-src'); }
+    try { offerRefUrl = await ai.uploadBase64(offerPhotos[0], 'offerref.png', 'image/png', 'perevod-src'); }
     catch (e) { log(id, 'warn', `Загрузка референс-фото оффера: ${e.message}`); }
   }
 

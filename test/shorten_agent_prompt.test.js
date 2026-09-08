@@ -239,7 +239,7 @@ test('forced Claude tool calls do not enable incompatible extended thinking', ()
 });
 
 test('planner falls back to a schema-forced GPT tool instead of free-form JSON', { concurrency: false }, async () => {
-  const kiePath = require.resolve('../src/kie');
+  const kiePath = require.resolve('../src/ai');
   const agentPath = require.resolve('../src/agents/shortenAgent');
   const realKie = require.cache[kiePath];
   const realAgent = require.cache[agentPath];
@@ -274,6 +274,9 @@ test('planner falls back to a schema-forced GPT tool instead of free-form JSON',
 
   require.cache[kiePath] = {
     exports: {
+      claudeLikelyDown: () => false,
+      useCloserouter: () => true,
+      systemBlocks: (stable) => stable,
       // A provider can return a syntactically valid tool block that is still
       // incomplete. That must fall through just like a transport outage.
       claudeToolJson: async () => ({ obj: { corePromise: 'partial only' }, stopReason: 'tool_use' }),
@@ -321,7 +324,7 @@ test('planner falls back to a schema-forced GPT tool instead of free-form JSON',
 });
 
 test('writer falls back when a structurally complete response fails deterministic content safety', { concurrency: false }, async () => {
-  const kiePath = require.resolve('../src/kie');
+  const kiePath = require.resolve('../src/ai');
   const agentPath = require.resolve('../src/agents/shortenAgent');
   const realKie = require.cache[kiePath];
   const realAgent = require.cache[agentPath];
@@ -329,6 +332,9 @@ test('writer falls back when a structurally complete response fails deterministi
 
   require.cache[kiePath] = {
     exports: {
+      claudeLikelyDown: () => false,
+      useCloserouter: () => true,
+      systemBlocks: (stable) => stable,
       claudeToolJson: async () => ({
         obj: {
           rewrites: [
@@ -377,7 +383,7 @@ test('writer falls back when a structurally complete response fails deterministi
 });
 
 test('auditor uses the forced audit schema and safely rejects an incomplete tool result', { concurrency: false }, async () => {
-  const kiePath = require.resolve('../src/kie');
+  const kiePath = require.resolve('../src/ai');
   const agentPath = require.resolve('../src/agents/shortenAgent');
   const realKie = require.cache[kiePath];
   const realAgent = require.cache[agentPath];
@@ -386,6 +392,9 @@ test('auditor uses the forced audit schema and safely rejects an incomplete tool
 
   require.cache[kiePath] = {
     exports: {
+      claudeLikelyDown: () => false,
+      useCloserouter: () => true,
+      systemBlocks: (stable) => stable,
       gptToolJson: async (args) => {
         forcedArgs = args;
         return {
@@ -434,13 +443,16 @@ test('auditor uses the forced audit schema and safely rejects an incomplete tool
 });
 
 test('auditor rejects schema-shaped JSON returned as plain text instead of a forced tool call', { concurrency: false }, async () => {
-  const kiePath = require.resolve('../src/kie');
+  const kiePath = require.resolve('../src/ai');
   const agentPath = require.resolve('../src/agents/shortenAgent');
   const realKie = require.cache[kiePath];
   const realAgent = require.cache[agentPath];
 
   require.cache[kiePath] = {
     exports: {
+      claudeLikelyDown: () => false,
+      useCloserouter: () => true,
+      systemBlocks: (stable) => stable,
       gptToolJson: async () => ({
         obj: {
           verdict: 'ok',

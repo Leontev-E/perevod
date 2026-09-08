@@ -2,6 +2,17 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+{
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  // Own DATA_DIR per test process: settings.json must not be shared with
+  // other test files running in parallel.
+  process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'perevod-test-'));
+  // Env keys are a legacy fallback merged into every key pool; on a server
+  // that sets them (prod .env) they would leak into these assertions.
+  for (const v of ['KIE_API_KEY', 'KIE_API_KEY_BACKUP', 'CLOSEROUTER_API_KEY', 'CLOSEROUTER_API_KEY_BACKUP']) delete process.env[v];
+}
 const fs = require('fs');
 const path = require('path');
 
@@ -90,13 +101,13 @@ test('the pipeline refuses to ship a mostly-untranslated archive', () => {
   // contract: a preflight before the work, and a completeness check after the
   // translation that THROWS instead of continuing to zip.
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'pipeline.js'), 'utf8');
-  assert.match(source, /kie\.checkBudget\(\)/);
+  assert.match(source, /ai\.checkBudget\(\)/);
   assert.match(source, /missRatio\s*>\s*0\.15/);
   const gate = source.slice(source.indexOf('const missRatio'), source.indexOf('const missRatio') + 900);
   assert.match(gate, /throw new Error/);
   // The shortener shares the same exposure.
   const shorten = fs.readFileSync(path.join(__dirname, '..', 'src', 'shortenPipeline.js'), 'utf8');
-  assert.match(shorten, /kie\.checkBudget\(\)/);
+  assert.match(shorten, /ai\.checkBudget\(\)/);
 });
 
 test('a second key takes over when the first runs out', { concurrency: false }, async () => {

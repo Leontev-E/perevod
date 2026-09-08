@@ -12,7 +12,9 @@ const { makeFileProcessor } = require('./extract');
 const { compareStructure } = require('./verify/structure');
 const { renderCheck, compareRenders } = require('./verify/render');
 const shortenAgent = require('./agents/shortenAgent');
-const kie = require('./kie');
+const ai = require('./ai');
+const verticalAgent = require('./agents/verticalAgent');
+const { verticalEnabled, isEligibleUnit, enforceVerticalSignoff } = require('./vertical');
 const {
   countWords,
   resolveWordTarget,
@@ -866,6 +868,54 @@ function issueNotes(audit) {
   ).join('\n').slice(0, 12000);
 }
 
+// Re-target the whole site to a new vertical on disk. Returns the report.
+async function applyVerticalChange(siteRoot, params, backupDir, id) {
+  const pre = scanSite(siteRoot, null);
+  const all = pre.perFile.flatMap(pf => pf.units.map(u => ({ ...u, relpath: pf.relpath })));
+  let brief = null;
+  try { brief = await verticalAgent.buildVerticalBrief(all.map(u => u.text), params, {}); } catch { brief = null; }
+  if (!brief) {
+    log(id, 'warn', 'Смена вертикали: ИИ-анализ страницы не ответил — сокращаем как есть, архив будет помечен для проверки.');
+    return { enabled: true, unavailable: true, from: params.verticalFrom, to: params.verticalTo };
+  }
+  log(id, 'progress', `Вертикаль: ${brief.oldVertical || '?'} → ${brief.newVertical}; понятий в карте: ${(brief.conceptMap || []).length}, стоп-слов старой темы: ${(brief.oldTerms || []).length}${brief.expertSpecialty ? ', эксперт: ' + brief.expertSpecialty : ''}`);
+  const candidates = all.filter(u => isEligibleUnit(u));
+  const adapted = await verticalAgent.adaptUnits(candidates, params, brief, (ev) => log(id, ev.type, ev.msg));
+  const map = adapted.map || {};
+  let written = 0;
+  let rejectedFiles = 0;
+  for (const pf of pre.perFile) {
+    const local = {};
+    let changed = 0;
+    for (const unit of pf.units) {
+      if (map[unit.gid] == null || map[unit.gid] === unit.text) continue;
+      local[unit.id] = map[unit.gid];
+      changed++;
+    }
+    if (!changed) continue;
+    try {
+      const processor = makeFileProcessor(pf.relpath, pf.originalText);
+      const applied = processor.apply(local);
+      if (applied.failures && applied.failures.length) { rejectedFiles++; continue; }
+      if ((pf.type === 'html' || pf.type === 'php') && !compareStructure(pf.originalText, applied.content, pf.type).ok) { rejectedFiles++; continue; }
+      backupOriginal(pf, backupDir);
+      files.writeTextFile(pf.abspath, applied.content, pf.enc);
+      written += changed;
+      log(id, 'file', `${pf.relpath}: вертикаль — переписано ${changed} фрагм.`);
+    } catch (error) {
+      rejectedFiles++;
+      log(id, 'warn', `${pf.relpath}: правки вертикали отклонены (${error.message}); файл оставлен как есть.`);
+    }
+  }
+  const report = {
+    ...adapted.report, from: brief.oldVertical || params.verticalFrom, to: brief.newVertical,
+    expertSpecialty: brief.expertSpecialty, keyBenefits: brief.keyBenefits, via: brief.via,
+    writtenUnits: written, rejectedFiles,
+  };
+  log(id, 'progress', `Смена вертикали: переписано ${adapted.report.rewritten} фрагм. (в файлы записано ${written}), без изменений ${adapted.report.kept}, отклонено защитой ${adapted.report.rejected}${rejectedFiles ? ', файлов откачено ' + rejectedFiles : ''}${adapted.report.unresolved ? ', остаток старой темы: ' + adapted.report.unresolved : ', остатков старой темы нет'}`);
+  return report;
+}
+
 async function runJob(job) {
   const id = job.id;
   const dir = jobsStore.jobDir(id);
@@ -885,7 +935,7 @@ async function runJob(job) {
 
     // Same preflight as the translator: with no credits the planner and writer
     // return nothing and the "shortened" archive is just the original.
-    const budget = await kie.checkBudget();
+    const budget = await ai.checkBudget();
     if (!budget.ok) throw new Error(budget.message);
 
     fs.mkdirSync(backupDir, { recursive: true });
@@ -893,6 +943,17 @@ async function runJob(job) {
     const siteRoot = extractZip(path.join(dir, 'upload.zip'), outDir);
     job.siteRoot = siteRoot;
     const integrityBefore = integritySnapshot(siteRoot);
+
+    // ---- change of vertical (optional) ----
+    // Done ON DISK before anything else: every eligible fragment (main copy,
+    // headings, alt/meta text) is rewritten for the new topic through the same
+    // structure gate, then the site is re-scanned so the planner, writer and
+    // auditor all see the new-topic page as "the source".
+    report.vertical = { enabled: false };
+    if (verticalEnabled(job.params)) {
+      log(id, 'step', `Меняем вертикаль: ${job.params.verticalFrom || 'текущая тема'} → ${job.params.verticalTo}…`);
+      report.vertical = await applyVerticalChange(siteRoot, job.params, backupDir, id);
+    }
 
     log(id, 'step', 'Отделяем основной текст от форм, интерфейса, цен, кода и юридических блоков…');
     const scan = scanSite(siteRoot, id);
@@ -1340,7 +1401,7 @@ async function runJob(job) {
       imagesTotal: [...integrityBefore.keys()].filter(relpath => files.isImage(relpath)).length,
     };
 
-    const signoff = evaluateSignoff({
+    let signoff = evaluateSignoff({
       stages: report.stages,
       target,
       finalWords,
@@ -1348,6 +1409,7 @@ async function runJob(job) {
       audit,
       render: renderVerdict,
     });
+    signoff = enforceVerticalSignoff(signoff, report.vertical);
 
     log(id, 'step', 'Собираем безопасный ZIP и превью…');
     const zipPath = path.join(dir, 'result.zip');

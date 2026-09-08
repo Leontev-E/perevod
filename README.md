@@ -8,7 +8,7 @@ Text, prices, forms and images are adapted - the layout stays intact.
 [![Docker](https://img.shields.io/badge/deploy-Docker-2496ED?logo=docker&logoColor=white)](#-quick-start)
 [![Node](https://img.shields.io/badge/Node-%E2%89%A520-339933?logo=nodedotjs&logoColor=white)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Powered by kie.ai](https://img.shields.io/badge/AI-kie.ai-8b5cf6)](https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75)
+[![Powered by closerouter.dev](https://img.shields.io/badge/AI-closerouter.dev-8b5cf6)](https://closerouter.dev)
 
 **English** · [Русский](README.ru.md)
 
@@ -28,6 +28,8 @@ You upload a ZIP of a landing page and a few parameters (country, language, curr
 - **Images** - text banners are re-drawn in the target language; product shots can be replaced with your own offer photos; real review/lifestyle photos are edited (the new package composited in) so the page stays alive.
 - **Never breaks the layout** - the DOM skeleton is diffed before/after; any edit that would change the structure is rolled back automatically.
 - **Writing systems** - pick Cyrillic / Latin / Arabic for languages that use several (Uzbek, Kazakh, Serbian…).
+- **Change of vertical** - re-target the page from one nutra vertical to another (joints → hypertension): the problem, symptoms, mechanism, benefits, expert specialty and testimonial outcomes are rewritten, while structure, prices, forms and names stay put. Available on both translation and shortening.
+- **Native-editor pass** - after translation a senior native copywriter reads each file as a whole and fixes what does not read natively (calques, word order, register); "maximum quality" adds a second, independent review.
 - **Self-improving** - the orchestrator keeps a growing list of "house rules" learned from past jobs.
 - **Real-browser check** - the result is rendered in a headless browser and compared to the original (funnel depth, forms, new JS errors).
 
@@ -56,7 +58,7 @@ flowchart TB
   ORCH --> T["Text agent"]
   ORCH --> IMG["Image agent"]
   ORCH --> QA["QA + structure gate"]
-  T --> KIE[("kie.ai API")]
+  T --> KIE[("closerouter.dev")]
   IMG --> KIE
   QA --> KIE
 ```
@@ -78,7 +80,7 @@ The installer:
 3. builds the image (Node + Chromium) and starts the container,
 4. prints your URL and login password.
 
-Then open the app → log in → **⚙ Settings** → paste your **kie.ai API key** (get one at [kie.ai → API Keys](https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75)). The key is stored on a persistent volume and survives rebuilds.
+Then open the app → log in → **⚙ Settings** → paste your **[closerouter.dev](https://closerouter.dev) key** — it pays for every text model (translation, the native-editor pass, the change of vertical, shortening, image analysis). A **[kie.ai](https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75) key** is optional and only redraws images; without it texts are still translated in full and images are left untouched. Keys are stored on a persistent volume and survive rebuilds.
 
 Update later with:
 
@@ -107,7 +109,7 @@ Everything lives in `.env` (created from [`.env.example`](.env.example)). No sec
 | `MAX_IMAGES` | `60` | Max image edits per job |
 | `MAX_UPLOAD_MB` | `80` | Max upload size |
 
-The **kie.ai key is set in the UI**, not here - it is saved to `/data/settings.json` on the Docker volume.
+The **API keys are set in the UI**, not here - they are saved to `/data/settings.json` on the Docker volume.
 
 > 🔒 **Production tip:** the app has a password gate but ships over plain HTTP on `WEB_PORT`. Put it behind a reverse proxy (Nginx / Caddy / Apache) with HTTPS and point `PUBLIC_BASE_URL` at your domain.
 
@@ -119,7 +121,7 @@ The **kie.ai key is set in the UI**, not here - it is saved to `/data/settings.j
 
 ## 🛠 Tech stack
 
-Node.js 20 · Express · Docker · headless Chromium (`puppeteer-core`) · `parse5` · `acorn` + `magic-string` · `sharp` · php-cli (tokenizer only) · multi-agent via **[kie.ai](https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75)** (GPT-5.5 orchestrator · Claude Sonnet 5 text · GPT Image 2 images).
+Node.js 20 · Express · Docker · headless Chromium (`puppeteer-core`) · `parse5` · `acorn` + `magic-string` · `sharp` · php-cli (tokenizer only) · multi-agent via **[closerouter.dev](https://closerouter.dev)** (Claude Sonnet 5 translates and edits · Claude Opus 4.8 second review · GPT-5.5 and Gemini as independent second opinions) · images via **[kie.ai](https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75)** (GPT Image 2).
 
 ## 📇 Contacts
 

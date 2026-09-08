@@ -336,6 +336,8 @@ async function gptToolJson({
 // answers `{"code":404,"msg":"This feature is currently not supported"}` for
 // deepseek-chat — a permanent "no", not a transient outage, so re-asking once
 // per batch for the whole job is pure latency.
+const KIE_CHAT_FALLBACKS = (process.env.TEXT_FALLBACK_MODELS || 'deepseek-chat,deepseek-reasoner').split(',').map(s => s.trim()).filter(Boolean);
+function chatFallbackModels() { return KIE_CHAT_FALLBACKS.slice(); }
 const chatUnsupported = new Set();
 async function chatCompletion(model, messages, { maxTokens = 8000, temperature = 0.2 } = {}) {
   if (chatUnsupported.has(model)) throw new Error('chat ' + model + ': unsupported on this account');
@@ -641,7 +643,7 @@ function extractJson(text) {
 }
 
 module.exports = {
-  claude, claudeJson, claudeToolJson, claudeLikelyDown, gpt, gptJson, gptToolJson, gptVisionJson, orchestrateJson, chatCompletion,
+  claude, claudeJson, claudeToolJson, claudeLikelyDown, gpt, gptJson, gptToolJson, gptVisionJson, orchestrateJson, chatCompletion, chatFallbackModels,
   creditsExhausted, creditsMessage, creditsInsufficientMessage, getBalance, getBalances, checkBudget,
   activeKey, allKeysExhausted,
   uploadBase64, createImageTask, pollImageTask, grokEditImage, editImageFallback, downloadBuffer,

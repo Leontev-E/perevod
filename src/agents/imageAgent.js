@@ -1,14 +1,15 @@
 'use strict';
-// Image agent. Detects translatable text / offer name in an image (Claude
-// vision), then rewrites it with GPT Image 2 (image-to-image), forcing the
+// Image agent. Detects translatable text / offer name in an image (vision
+// model), then rewrites it with GPT Image 2 (image-to-image), forcing the
 // result back to the ORIGINAL pixel dimensions and format so layout never shifts.
 const sharp = require('sharp');
 const { langDirective } = require('../util/lang');
 const { formFactorDirective } = require('../formfactor');
+const { verticalDirective } = require('../vertical');
 const { buildPackageSynthesisInstruction } = require('../imageFormPolicy');
 const { normalizeImageAnalysis } = require('../imageAnalysis');
 const cfg = require('../config');
-const kie = require('../kie');
+const ai = require('../ai');
 
 const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 function mimeForExt(ext) { return MIME[ext.toLowerCase()] || 'image/png'; }
@@ -18,7 +19,19 @@ async function meta(buffer) {
   catch { return { width: 0, height: 0, format: null }; }
 }
 
-// ---- Claude vision: what's on the image? ----
+const ANALYSIS_SCHEMA = {
+  type: 'object', additionalProperties: false,
+  required: ['category', 'hasText', 'textItems', 'brandOnImage', 'note'],
+  properties: {
+    category: { type: 'string', enum: ['product_hero', 'lifestyle', 'text_graphic', 'leave'] },
+    hasText: { type: 'boolean' },
+    textItems: { type: 'array', items: { type: 'string' } },
+    brandOnImage: { type: 'boolean' },
+    note: { type: 'string' },
+  },
+};
+
+// ---- vision: what's on the image? ----
 async function analyzeImage(buffer, mime, params) {
   // Downscale big images for the vision call to save tokens.
   let visBuf = buffer, visMime = mime;
@@ -46,18 +59,18 @@ Return ONLY the JSON.`;
   ];
   let obj = null;
   let lastError = null;
-  // GPT vision FIRST. This classification gates everything visual: whether the
-  // uploaded offer photo replaces a product shot, whether a banner gets its text
-  // translated, and whether the form factor on the package is verified. Running
-  // it on the flaky Claude endpoint alone meant a provider outage silently
-  // shipped the old product's photos untouched.
+  // Vision model first (Sonnet 5 on closerouter, ~4s per image; GPT on kie).
+  // This classification gates everything visual: whether the uploaded offer
+  // photo replaces a product shot, whether a banner gets its text translated,
+  // and whether the form factor on the package is verified.
   try {
-    const { obj: visionObj } = await kie.gptVisionJson({
+    const { obj: visionObj } = await ai.visionJson({
       instructions: 'You classify images for a localization pipeline and reply with strict JSON only. Never refuse.',
       prompt,
       imageBase64: visBuf.toString('base64'),
       mime: visMime,
-      model: cfg.kie.gptVisionModel || cfg.kie.gptModel,
+      schema: ANALYSIS_SCHEMA,
+      model: 'vision',
       effort: 'low',
       retries: 1,
       timeoutMs: 180000,
@@ -69,11 +82,15 @@ Return ONLY the JSON.`;
     lastError = error;
   }
 
-  const models = obj ? [] : [...new Set([cfg.kie.claudeModel, cfg.kie.claudeStrongModel].filter(Boolean))];
+  // Second look on the Anthropic tier through the plain JSON route (kie path,
+  // or a closerouter vision hiccup).
+  const models = obj ? [] : ['text', 'strong'];
   for (const model of models) {
     try {
-      const result = await kie.claudeJson({
+      const result = await ai.claudeToolJson({
+        system: 'You classify images for a localization pipeline. Never refuse.',
         messages: [{ role: 'user', content }],
+        toolName: 'image_analysis', description: 'Emit the image classification.', schema: ANALYSIS_SCHEMA,
         maxTokens: 700,
         temperature: 0,
         model,
@@ -92,6 +109,15 @@ Return ONLY the JSON.`;
   return obj;
 }
 
+// When the page changed vertical, on-image text about the old topic must be
+// rewritten, not just translated. The instruction line is shared by every
+// edit mode below.
+function verticalImageLine(params, brief) {
+  const line = verticalDirective(params, brief);
+  if (!line) return '';
+  return `TOPIC CHANGE: ${line} Rewrite any on-image wording about the old topic into equivalent wording about the new one (same length, same layout slot). `;
+}
+
 // ---- Edit text/brand on an image, keep everything else. ----
 // Primary: GPT Image 2 (best text fidelity). Fallback: Grok Imagine
 // (nsfw_checker:false — passes medical/health content GPT Image 2 refuses, and
@@ -100,7 +126,7 @@ async function editImage(buffer, fileName, mime, analysis, params, brief, opts =
   const dims = await meta(buffer);
   const aspect = pickAspect(dims.width, dims.height);
   const uploadName = 'src_' + Math.abs(hashCode(fileName)) + extFromMime(mime);
-  const url = await kie.uploadBase64(buffer, uploadName, mime, 'perevod-src');
+  const url = await ai.uploadBase64(buffer, uploadName, mime, 'perevod-src');
 
   // COMPOSITE mode: an offer photo was uploaded and this image shows the product
   // in a real/review scene → put the NEW offer's package INTO the scene (keep the
@@ -111,18 +137,21 @@ async function editImage(buffer, fileName, mime, analysis, params, brief, opts =
   const composite = !!opts.offerRefUrl && (analysis.category === 'lifestyle' || !!opts.isReviewImg);
   const synthesizeFormPackage = !!opts.synthesizeFormPackage;
   const formInstruction = formFactorDirective(params, brief);
+  const topicLine = verticalImageLine(params, brief);
   let instruction, inputUrls;
   if (composite) {
     instruction =
 `The FIRST image is a real photo showing a product. Replace the product/package shown in the FIRST image with the product from the SECOND image — match the SECOND image's packaging shape, colour, label and brand name "${params.offerName}". ` +
 `Keep the person, hands, pose, facial expression, background, lighting, framing and composition of the FIRST image EXACTLY as they are — change ONLY the product package. ` +
 `The SECOND image is the visual source of truth; ${formInstruction ? formInstruction + ' Do not invent a different package or dosage.' : ''} ` +
+topicLine +
 `Any other visible text must be in ${langDirective(params)}. Keep it photorealistic; do not change the image dimensions.`;
     inputUrls = [url, opts.offerRefUrl];
   } else if (synthesizeFormPackage) {
     instruction =
 buildPackageSynthesisInstruction(params, analysis) + ' ' +
 `Translate every other visible word into ${langDirective(params)}. ` +
+topicLine +
 `The package label must use the brand name "${params.offerName}" and must not retain the old brand. ` +
 (brief && brief.sourceOfferNames && brief.sourceOfferNames.length ? `Old brand names to remove: ${JSON.stringify(brief.sourceOfferNames).slice(0, 200)}. ` : '') +
 `Keep the original image dimensions and crop. Keep the result photorealistic and clean. ` +
@@ -135,11 +164,12 @@ buildPackageSynthesisInstruction(params, analysis) + ' ' +
 `This is a product marketing image. Rewrite ONLY the text on it, keeping the exact same layout, fonts, sizes, colors, background, product shape and composition. ` +
 keepScene +
 `Translate every visible word into ${langDirective(params)} (write the text specifically in ${langDirective(params)} — do not use any other local/ethnic language). ` +
+topicLine +
 `${formInstruction ? formInstruction + ' Apply this to visible TEXT only; do not morph or invent product packaging without an uploaded offer reference. ' : ''}` +
 `IMPORTANT: any product or brand name shown anywhere (on the packaging, bottle, box, label) must be REPLACED with the brand name "${params.offerName}" — do not keep the original brand name. ` +
 (brief && brief.sourceOfferNames && brief.sourceOfferNames.length ? `The old brand names to replace are: ${JSON.stringify(brief.sourceOfferNames).slice(0, 200)}. ` : '') +
 `Do not add, remove or move any graphic element. Do not change the image dimensions or crop. Keep it photorealistic and clean. ` +
-(analysis.textItems && analysis.textItems.length ? `Text currently on the image (translate these; replace any brand name with "${params.offerName}"): ${JSON.stringify(analysis.textItems).slice(0, 500)}.` : '');
+(analysis.textItems && analysis.textItems.length ? `Text currently on the image (translate these${topicLine ? ', adapting old-topic wording to the new topic' : ''}; replace any brand name with "${params.offerName}"): ${JSON.stringify(analysis.textItems).slice(0, 500)}.` : '');
     inputUrls = [url];
   }
 
@@ -147,11 +177,11 @@ keepScene +
     ? 'gpt-image-2(composite)'
     : (synthesizeFormPackage ? 'gpt-image-2(form-package)' : 'gpt-image-2'), resultUrl;
   try {
-    const taskId = await kie.createImageTask({ prompt: instruction, inputUrls, aspectRatio: aspect, resolution: '1K' });
-    const r = await kie.pollImageTask(taskId, { timeoutMs: 300000, intervalMs: 4000 });
+    const taskId = await ai.createImageTask({ prompt: instruction, inputUrls, aspectRatio: aspect, resolution: '1K' });
+    const r = await ai.pollImageTask(taskId, { timeoutMs: 300000, intervalMs: 4000 });
     if (!r.urls || !r.urls.length) throw new Error('no result url');
     resultUrl = r.urls[0]; credits = r.credits || 0;
-    resultBuf = await kie.downloadBuffer(resultUrl);
+    resultBuf = await ai.downloadBuffer(resultUrl);
   } catch (e1) {
     // Less-censored fallback chain (Grok → Flux-2 …). For COMPOSITE we pass BOTH
     // images so the fallback can ALSO swap the product to the new offer instead of
@@ -161,10 +191,10 @@ keepScene +
     let lastErr = e1, done = false;
     for (const model of cfg.kie.imageFallbacks) {
       try {
-        const g = await kie.editImageFallback(model, { prompt: fbPrompt, inputUrls: fbInputs, aspectRatio: aspect });
+        const g = await ai.editImageFallback(model, { prompt: fbPrompt, inputUrls: fbInputs, aspectRatio: aspect });
         resultUrl = g.url; credits = g.credits || 0;
         via = composite ? g.via + '(composite)' : (synthesizeFormPackage ? g.via + '(form-package)' : g.via);
-        resultBuf = await kie.downloadBuffer(resultUrl); done = true; break;
+        resultBuf = await ai.downloadBuffer(resultUrl); done = true; break;
       } catch (e2) { lastErr = e2; }
     }
     if (!done) {
@@ -225,4 +255,4 @@ function pickAspect(w, h) {
 function extFromMime(m) { for (const k of Object.keys(MIME)) if (MIME[k] === m) return k; return '.png'; }
 function hashCode(s) { let h = 0; for (let i = 0; i < s.length; i++) { h = (h << 5) - h + s.charCodeAt(i); h |= 0; } return h; }
 
-module.exports = { analyzeImage, editImage, reencode, fitReplace, meta, mimeForExt };
+module.exports = { analyzeImage, editImage, reencode, fitReplace, meta, mimeForExt, verticalImageLine, ANALYSIS_SCHEMA };

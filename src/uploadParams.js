@@ -1,4 +1,5 @@
 'use strict';
+const { parseVerticalParams } = require('./vertical');
 
 function value(body, key) {
   return String(body && body[key] != null ? body[key] : '').trim();
@@ -22,6 +23,8 @@ function parseUploadParams(body) {
     // switched on process-wide via QUALITY_MODE, so nobody could actually use it.
     qualityMode: b.qualityMode != null,
     formKit: b.formKitToggle != null && b.formKit ? value(b, 'formKit') : '',
+    // "Change the vertical": re-target the copy to another health topic before translating.
+    ...parseVerticalParams(b),
   };
 }
 

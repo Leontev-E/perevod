@@ -127,7 +127,7 @@ ${FONTS}<style>${CSS}</style></head><body>
   <a href="/shorten"${active === 'shorten' ? ' class="active" aria-current="page"' : ''}>✂ Сокращение</a>
 </nav>
 ${body}
-<div class="foot">AI‑обработка лендингов с защитой структуры · <a href="/settings">ключ kie.ai</a> · <a href="/logout" onclick="return confirm('Выйти?')">выйти</a></div>
+<div class="foot">AI‑обработка лендингов с защитой структуры · <a href="/settings">ключи ИИ</a> · <a href="/logout" onclick="return confirm('Выйти?')">выйти</a></div>
 </div>${PARALLAX}</body></html>`;
 }
 
@@ -142,6 +142,51 @@ ${err ? `<div class="alert" style="margin-bottom:16px">Неверный паро
 <button class="btn big" type="submit">Войти →</button></form></div>`);
 }
 
+// Provider banners shared by both forms: no key at all, or the text provider
+// ran dry. An empty balance is indistinguishable from "the translator is
+// broken" once a job has already run, so it is said up front.
+function providerBanner(opts, what) {
+  const o = opts || {};
+  if (o.hasKey === false) {
+    return `<div class="alert" style="margin-bottom:18px">Ключ ИИ-провайдера не задан — без него ${what} не запустится. <a href="/settings"><b>Указать ключ closerouter.dev →</b></a></div>`;
+  }
+  const broke = typeof o.balance === 'number' && o.balance <= 0;
+  if (broke) {
+    const isCr = o.provider !== 'kie';
+    const where = isCr ? 'closerouter.dev' : 'kie.ai';
+    const link = isCr ? 'https://closerouter.dev' : 'https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75';
+    return `<div class="alert" style="margin-bottom:18px">На ${where} закончились кредиты (остаток <b>${o.balance.toFixed(2)}</b>) — ${what} не выполнится. <a href="${link}" target="_blank" rel="noopener"><b>Пополнить →</b></a></div>`;
+  }
+  let note = '';
+  if (o.provider === 'kie') note += `<div class="alert" style="margin-bottom:18px">Ключ closerouter.dev не задан — тексты идут через kie.ai (старый маршрут, качество ниже). <a href="/settings"><b>Добавить ключ →</b></a></div>`;
+  return note;
+}
+
+const VERTICALS = ['суставы', 'гипертония', 'диабет', 'похудение', 'простатит', 'потенция', 'зрение', 'слух', 'паразиты', 'грибок', 'варикоз', 'печень', 'сердце', 'память и мозг', 'псориаз', 'геморрой', 'курение', 'алкоголизм', 'волосы', 'кожа и морщины', 'щитовидная железа', 'почки', 'иммунитет', 'сон и нервы'];
+
+// "Change the vertical" section — identical on the translation and shortening forms.
+function verticalSection(idPrefix, what) {
+  const p = idPrefix;
+  return `<div class="field">
+    <label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="verticalToggle" id="${p}-vertical-toggle" style="width:auto;height:18px"> Изменить вертикаль</label>
+    <div id="${p}-vertical-wrap" style="margin-top:10px;display:none">
+      <div class="grid3">
+        <div class="field"><label>Текущая вертикаль <span class="hint" style="display:inline">— по желанию</span></label>
+          <input type="text" name="verticalFrom" list="${p}-vertical-options" placeholder="Например: суставы" autocomplete="off">
+          <span class="hint">Если пусто — определим по тексту.</span></div>
+        <div class="field" style="grid-column:span 2"><label>Новая вертикаль</label>
+          <input type="text" name="verticalTo" id="${p}-vertical-to" list="${p}-vertical-options" placeholder="Например: гипертония" autocomplete="off">
+          <span class="hint">Под какую тему переписать лендинг: проблема, симптомы, механизм, отзывы, эксперт.</span></div>
+      </div>
+      <datalist id="${p}-vertical-options">${VERTICALS.map(v => `<option value="${esc(v)}">`).join('')}</datalist>
+      <div class="field"><label>Про новый продукт <span class="hint" style="display:inline">— по желанию</span></label>
+        <textarea name="verticalNotes" maxlength="3000" placeholder="Что это за продукт, из чего, какие обещания важны, какие нельзя давать. Например: капсулы на экстракте боярышника, нормализует давление за 2 недели, без клинических цифр"></textarea>
+        <span class="hint">Структура, цены, формы, имена и кнопки остаются. Переписывается только смысловой текст: заголовки, проблема, механизм, преимущества, отзывы, слова эксперта, подписи к картинкам${what ? ' — ' + what : ''}.</span></div>
+    </div>
+  </div>
+  <script>(function(){var t=document.getElementById('${p}-vertical-toggle'),w=document.getElementById('${p}-vertical-wrap'),to=document.getElementById('${p}-vertical-to');function sync(){w.style.display=t.checked?'block':'none';to.required=t.checked;}t.addEventListener('change',sync);sync();})();</script>`;
+}
+
 function optionList(selected) {
   return Object.keys(MAP)
     .sort((a, b) => MAP[a].name.localeCompare(MAP[b].name, 'ru'))
@@ -150,15 +195,8 @@ function optionList(selected) {
 }
 
 function uploadPage(opts) {
-  const noKey = opts && opts.hasKey === false;
-  // An empty balance is indistinguishable from "the translator is broken" once a
-  // job has already run, so it is said up front, before anything is uploaded.
-  const broke = opts && typeof opts.balance === 'number' && opts.balance <= 0;
-  const banner = noKey
-    ? `<div class="alert" style="margin-bottom:18px">Ключ kie.ai не задан — без него перевод не запустится. <a href="/settings"><b>Указать ключ →</b></a></div>`
-    : (broke
-      ? `<div class="alert" style="margin-bottom:18px">На kie.ai закончились кредиты (баланс <b>${opts.balance.toFixed(2)}</b>) — перевод не выполнится. <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener"><b>Пополнить →</b></a></div>`
-      : '');
+  const banner = providerBanner(opts, 'перевод')
+    + (opts && opts.hasImageKey === false ? `<div class="alert" style="margin-bottom:18px">Ключ kie.ai не задан — картинки останутся без изменений, тексты переведутся полностью. <a href="/settings"><b>Добавить →</b></a></div>` : '');
   return layout('Новый перевод', `${banner}<div class="card">
 <div class="tag" style="margin-bottom:18px">Новый перевод</div>
 <form method="post" action="/upload" enctype="multipart/form-data" id="f">
@@ -200,8 +238,10 @@ function uploadPage(opts) {
     <input type="file" name="offerPhotos" accept="image/*" multiple>
     <span class="hint">Реальные фото нового продукта — ими заменим товар на лендинге (баннеры с текстом переводим отдельно). Без них продуктовые фото останутся как есть.</span>
   </div>
+  ${verticalSection('tr', 'затем всё переводится под выбранное ГЕО')}
   <div class="field"><label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="translateImages" checked style="width:auto;height:18px"> Переводить и адаптировать картинки</label></div>
-  <div class="field"><label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="qualityMode" style="width:auto;height:18px"> Улучшенное качество перевода (дольше)</label></div>
+  <div class="field"><label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="qualityMode" style="width:auto;height:18px"> Максимальное качество: вторая вычитка сильной моделью (дольше и дороже)</label>
+    <span class="hint">Перевод и первую редакторскую вычитку носителем языка делаем всегда; здесь добавляется независимая вторая вычитка каждого файла.</span></div>
   <div class="field">
     <label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="formKitToggle" id="formkit-toggle" style="width:auto;height:18px"> Заменить форму заказа на игру-воронку</label>
     <div id="formkit-select-wrap" style="margin-top:10px;display:none;">
@@ -237,13 +277,7 @@ if(fkt)fkt.addEventListener('change',function(){fkw.style.display=fkt.checked?'b
 }
 
 function shortenPage(opts) {
-  const noKey = opts && opts.hasKey === false;
-  const broke = opts && typeof opts.balance === 'number' && opts.balance <= 0;
-  const banner = noKey
-    ? `<div class="alert" style="margin-bottom:18px">Ключ kie.ai не задан — без него интеллектуальное сокращение не запустится. <a href="/settings"><b>Указать ключ →</b></a></div>`
-    : (broke
-      ? `<div class="alert" style="margin-bottom:18px">На kie.ai закончились кредиты (баланс <b>${opts.balance.toFixed(2)}</b>) — сокращение не выполнится. <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener"><b>Пополнить →</b></a></div>`
-      : '');
+  const banner = providerBanner(opts, 'сокращение');
   return layout('Новое сокращение', `${banner}<div class="card">
 <div class="tag" style="margin-bottom:18px">Умное сокращение текста</div>
 <h2>Сделать лендинг короче — не слабее</h2>
@@ -280,6 +314,7 @@ function shortenPage(opts) {
     <span class="hint">Если есть критически важный аргумент, факт, оговорка или фраза — укажите здесь. Числа, имена, ссылки и технические плейсхолдеры защищаются автоматически.</span>
   </div>
 
+  ${verticalSection('sh', 'затем текст сокращается до заданного объёма')}
   <div class="alert ok" style="margin:18px 0">
     <b>Что входит в объём:</b> история, проблема, решение, преимущества, экспертные блоки, доказательства, отзывы и работа с возражениями.<br>
     <b>Что не входит:</b> меню, кнопки, формы, цены, таймеры, остатки, юридический и системный текст.
@@ -308,12 +343,13 @@ document.getElementById('shorten-form').addEventListener('submit',function(){var
 function jobPage(job) {
   const p = job.params || {};
   const isShorten = p.operation === 'shorten';
-  const formSummary = p.offerForm ? ` · <span class="muted">Форм-фактор: ${esc(p.offerForm)}</span>` : '';
+  const formSummary = (p.offerForm ? ` · <span class="muted">Форм-фактор: ${esc(p.offerForm)}</span>` : '')
+    + (p.verticalChange && p.verticalTo ? ` · <span class="muted">Вертикаль: ${esc(p.verticalFrom || 'авто')} → ${esc(p.verticalTo)}</span>` : '');
   const shortenTarget = p.shortenMode === 'percent'
     ? `сократить примерно на <b>${esc(p.reductionPercent)}%</b>`
     : `цель около <b>${esc(p.targetWords)} слов</b>`;
   const summary = isShorten
-    ? `<b>Сокращение лендинга</b> · ${shortenTarget}<span class="muted"> · формы, код и изображения защищены</span>`
+    ? `<b>Сокращение лендинга</b> · ${shortenTarget}<span class="muted"> · формы, код и изображения защищены</span>${formSummary}`
     : `<b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}`;
   const newHref = isShorten ? '/shorten' : '/';
   const newLabel = isShorten ? '＋ Новое сокращение' : '＋ Новый перевод';
@@ -333,6 +369,7 @@ function line(ev){var cls='l-'+(ev.type||'');var pre=ev.type==='step'?'▶ ':(ev
 function setStatus(s){var m={done:'готово',review:'нужна проверка',error:'ошибка',running:'в работе',queued:'в очереди'};statusEl.textContent=m[s]||s;statusEl.className='pill '+(s==='done'?'ok':(s==='review'?'warn':(s==='error'?'err':'run')));}
 function russianAuditSummary(summary,qa){var s=String(summary||'');var letters=s.match(/[A-Za-zА-Яа-яЁё]/g)||[];var cyr=s.match(/[А-Яа-яЁё]/g)||[];if(cyr.length>=6&&cyr.length/Math.max(1,letters.length)>=.45)return s;return qa&&qa.verdict==='ok'?'Смысл, факты и сила аргументации сохранены; существенных потерь не обнаружено.':'Независимый аудит не подтвердил сохранение всех значимых смыслов и аргументов; требуется проверка результата.';}
 function showResult(r){if(!r)return;var needsReview=!!(r.signoff&&r.signoff.verdict==='review');var title=needsReview?'Нужна проверка':'Готово';var icon=needsReview?'⚠':'🎉';var color=needsReview?'#b45309':'#059669';var shadow=needsReview?'rgba(180,83,9,.35)':'rgba(5,150,105,.4)';var h='<div class="card lift" style="box-shadow:0 24px 50px -18px '+shadow+',inset 0 1px 0 rgba(255,255,255,.9)"><div class="tag" style="margin-bottom:14px;color:'+color+'">'+title+'</div><h2>'+title+' '+icon+'</h2><div class="row" style="margin-top:14px"><a class="btn green" href="'+r.zip+'">⬇ Скачать ZIP</a> <a class="btn blue" href="'+r.preview+'" target="_blank">👁 Превью</a> <a class="btn ghost" href="${newHref}">${newLabel}</a></div>';if(r.signoff&&r.signoff.message){h+='<div class="alert'+(needsReview?'':' ok')+'" style="margin-top:16px">'+esc(r.signoff.message)+'</div>';}
+if(r.report&&r.report.vertical&&r.report.vertical.enabled){var vt=r.report.vertical;h+='<div style="margin-top:18px"><b>Смена вертикали</b><div class="kv"><span>Тема</span><b>'+esc(vt.from||'—')+' → '+esc(vt.to||'—')+'</b></div>'+(vt.unavailable?'<div class="alert" style="margin-top:12px">ИИ-анализ страницы не ответил — вертикаль не изменена, проверьте текст.</div>':'<div class="kv"><span>Переписано фрагментов</span><b>'+(vt.rewritten||0)+'</b></div><div class="kv"><span>Без изменений</span><b>'+(vt.kept||0)+'</b></div><div class="kv"><span>Отклонено защитой</span><b>'+(vt.rejected||0)+'</b></div><div class="kv"><span>Остаток старой темы</span><b>'+(vt.unresolved||0)+'</b></div>'+(vt.expertSpecialty?'<div class="kv"><span>Эксперт</span><b>'+esc(vt.expertSpecialty)+'</b></div>':''))+'</div>';if(vt.unresolved){h+='<div class="alert" style="margin-top:12px">Остались упоминания старой вертикали — проверьте их в превью.</div>';}}
 if(r.report&&r.report.render&&r.report.render.verdict){var rv=r.report.render;if(rv.verdict==='regression'){h+='<div class="alert" style="margin-top:16px">Возможно, где-то поехал элемент — на всякий случай откройте превью и проверьте глазами.</div>';}else if(rv.verdict==='ok'){h+='<div class="alert ok" style="margin-top:16px">Проверили в настоящем браузере — вёрстка и форма на месте.</div>';}}
 if(IS_SHORTEN&&r.report){var sr=r.report;h+='<div style="margin-top:18px"><b>Основной текст</b><div class="kv"><span>Было</span><b>'+(sr.sourceWords||0)+' слов</b></div><div class="kv"><span>Стало</span><b>'+(sr.finalWords||0)+' слов</b></div><div class="kv"><span>Сокращение</span><b>−'+(sr.reductionPercent||0)+'%</b></div><div class="kv"><span>Рабочая цель</span><b>≈'+(sr.effectiveTarget||0)+' слов</b></div></div>';
 if(sr.safetyAdjusted){h+='<div class="alert" style="margin-top:12px">Запрошенный объём был ниже безопасного минимума: редактор сохранил больше текста, чтобы не потерять смысл и аргументацию.</div>';}
@@ -355,35 +392,53 @@ es.onerror=function(){};
 
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
+function balanceRows(rows, unit) {
+  if (!Array.isArray(rows) || !rows.length) return '';
+  return `<div style="margin:0 0 14px">${rows.map(r => `<div class="kv"><span>${esc(r.masked)}</span><b>${
+    typeof r.balance === 'number' ? (unit === '$' ? '$' : '') + r.balance.toFixed(2) + (unit === '$' && typeof r.total === 'number' ? ` <span class="muted">из $${r.total.toFixed(2)}</span>` : '') : '—'
+  }</b></div>`).join('')}</div>`;
+}
+
 function settingsPage(o) {
   o = o || {};
   const msg = o.saved ? `<div class="alert ok" style="margin-bottom:16px">✔ Готово, ключ сохранён.</div>`
-    : (o.nokey ? `<div class="alert" style="margin-bottom:16px">Сначала укажите ключ kie.ai — без него перевод не запустится.</div>` : '');
-  const cur = o.masked
-    ? `<div class="note" style="margin:0 0 14px">Сейчас установлен: <b>${esc(o.masked)}</b> — введите новый, чтобы заменить. Пустое поле = оставить как есть.</div>`
+    : (o.nokey ? `<div class="alert" style="margin-bottom:16px">Сначала укажите ключ closerouter.dev — без него перевод и сокращение не запустятся.</div>` : '');
+  const crRows = Array.isArray(o.closerouterBalances) ? o.closerouterBalances : [];
+  const crFunded = crRows.some(r => typeof r.balance === 'number' && r.balance > 0);
+  const crBal = balanceRows(crRows, '$') + (crRows.length && !crFunded
+    ? `<div class="alert" style="margin:0 0 14px">Кредитов нет ни на одном ключе — тексты обрабатываться не будут. <a href="https://closerouter.dev" target="_blank" rel="noopener">Пополнить</a>.</div>` : '');
+  const crCur = o.closerouterMasked
+    ? `<div class="note" style="margin:0 0 14px">Сейчас установлен: <b>${esc(o.closerouterMasked)}</b> — введите новый, чтобы заменить. Пустое поле = оставить как есть.</div>`
     : `<div class="note" style="margin:0 0 14px">Ключ ещё не задан.</div>`;
-  const rows = Array.isArray(o.balances) ? o.balances : [];
-  const anyFunded = rows.some(r => typeof r.balance === 'number' && r.balance > 0);
-  const bal = rows.length
-    ? `<div style="margin:0 0 14px">${rows.map(r => `<div class="kv"><span>${esc(r.masked)}</span><b>${
-      typeof r.balance === 'number' ? r.balance.toFixed(2) : '—'
-    }</b></div>`).join('')}</div>${anyFunded ? '' :
-      `<div class="alert" style="margin:0 0 14px">Кредитов нет ни на одном ключе — перевод работать не будет. <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener">Пополнить</a>.</div>`}`
-    : '';
-  return layout('Настройки', `${msg}<div class="card lift" style="max-width:660px">
-  <div class="tag" style="margin-bottom:16px">Доступ</div>
+  const kieRows = Array.isArray(o.kieBalances) ? o.kieBalances : [];
+  const kieFunded = kieRows.some(r => typeof r.balance === 'number' && r.balance > 0);
+  const kieBal = balanceRows(kieRows, '') + (kieRows.length && !kieFunded
+    ? `<div class="alert" style="margin:0 0 14px">Кредитов нет ни на одном ключе — картинки редактироваться не будут. <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener">Пополнить</a>.</div>` : '');
+  const kieCur = o.kieMasked
+    ? `<div class="note" style="margin:0 0 14px">Сейчас установлен: <b>${esc(o.kieMasked)}</b> — введите новый, чтобы заменить. Пустое поле = оставить как есть.</div>`
+    : `<div class="note" style="margin:0 0 14px">Ключ ещё не задан.</div>`;
+  return layout('Настройки', `${msg}<form method="post" action="/settings"><div class="card lift" style="max-width:660px">
+  <div class="tag" style="margin-bottom:16px">Тексты и анализ</div>
+  <h2>Ключ closerouter.dev</h2>
+  <div class="note" style="margin:0 0 18px">Через него работают все текстовые модели: перевод, редакторская вычитка, смена вертикали, сокращение, анализ картинок. Получить или пополнить: <a href="https://closerouter.dev" target="_blank" rel="noopener">closerouter.dev</a>.</div>
+  ${crBal}
+  ${crCur}
+  <div class="field"><label>Ключи closerouter.dev (по одному в строке)</label>
+    <textarea name="closerouterKey" rows="2" placeholder="closerouter_…" autocomplete="off" spellcheck="false" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" ${o.closerouterMasked ? '' : 'autofocus'}></textarea>
+    <div class="muted" style="margin-top:6px">Можно указать несколько: пока на первом есть кредиты, работает он; когда кончатся — задания уйдут на следующий.</div>
+  </div>
+</div>
+<div class="card lift" style="max-width:660px">
+  <div class="tag" style="margin-bottom:16px">Картинки</div>
   <h2>Ключ kie.ai</h2>
-  <div class="note" style="margin:0 0 18px">Ключ хранится на сервере и переживает обновления. Получить или пополнить: <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener">kie.ai</a> → API Keys.</div>
-  ${bal}
-  ${cur}
-  <form method="post" action="/settings">
-    <div class="field"><label>Ключи kie.ai (по одному в строке)</label>
-      <textarea name="kieKey" rows="3" placeholder="вставьте ключ" autocomplete="off" spellcheck="false" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" ${o.masked ? '' : 'autofocus'}></textarea>
-      <div class="muted" style="margin-top:6px">Можно указать несколько: пока на первом есть кредиты, работает он; когда кончатся — задания автоматически уйдут на следующий. Пустое поле = оставить как есть.</div>
-    </div>
-    <button class="btn big" type="submit">Сохранить</button>
-  </form>
-</div>`);
+  <div class="note" style="margin:0 0 18px">Нужен только для перерисовки баннеров и подмены продукта на фото (GPT Image 2, Grok, Flux). Без него тексты переводятся полностью, картинки остаются как есть. Получить или пополнить: <a href="https://kie.ai?ref=f5a044e67d35962c997eed6db4e5aa75" target="_blank" rel="noopener">kie.ai</a> → API Keys.</div>
+  ${kieBal}
+  ${kieCur}
+  <div class="field"><label>Ключи kie.ai (по одному в строке)</label>
+    <textarea name="kieKey" rows="2" placeholder="вставьте ключ" autocomplete="off" spellcheck="false" style="width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace"></textarea>
+  </div>
+  <button class="btn big" type="submit">Сохранить</button>
+</div></form>`);
 }
 
 module.exports = { layout, loginPage, uploadPage, shortenPage, jobPage, settingsPage };

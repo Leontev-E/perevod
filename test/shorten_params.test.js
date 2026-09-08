@@ -21,6 +21,10 @@ test('exact-word shortening parameters are normalized for a shortening job', () 
     targetWords: 700,
     reductionPercent: null,
     mustPreserve: 'Keep the doctor qualification and guarantee.',
+    verticalChange: false,
+    verticalFrom: '',
+    verticalTo: '',
+    verticalNotes: '',
   });
 });
 

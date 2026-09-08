@@ -1,4 +1,5 @@
 'use strict';
+const { parseVerticalParams } = require('./vertical');
 
 const TARGET_MIN = 100;
 const TARGET_MAX = 20000;
@@ -37,6 +38,8 @@ function parseShortenParams(body) {
     targetWords,
     reductionPercent,
     mustPreserve,
+    // "Change the vertical": re-target the copy to another health topic before shortening.
+    ...parseVerticalParams(b),
   };
 }
 

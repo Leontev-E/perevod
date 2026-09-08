@@ -1,7 +1,7 @@
 'use strict';
 
 const cfg = require('../config');
-const kie = require('../kie');
+const ai = require('../ai');
 const {
   countWords,
   classifyUnit,
@@ -413,63 +413,67 @@ function normalizeAudit(obj, unitIds) {
 
 async function opusThenFallback({ system, prompt, schema, toolName, maxTokens, isComplete, effort = 'high', timeoutMs }) {
   let partial = null;
-  let errors = [];
+  const errors = [];
   const usable = (obj) => obj && typeof obj === 'object'
     && (typeof isComplete !== 'function' || isComplete(obj));
-  // GPT leg FIRST (2026-08-05): kie's /claude/v1/messages endpoint has been
-  // returning HTTP 500 for every Claude model for days (checked live), while
-  // /codex/v1/responses is healthy. Trying the dead Claude leg first only
-  // burns wall-clock. The Claude leg stays as a fallback for when the GPT leg
-  // fails or the endpoint recovers.
-  try {
-    const forced = await kie.gptToolJson({
-      instructions: system + ' Emit exactly one complete tool payload. Every required array item and supplied ID is mandatory.',
-      input: prompt,
-      toolName,
-      description: 'Emit the complete validated JSON result.',
-      schema,
-      model: cfg.kie.gptArtifactModel || cfg.kie.gptStrongModel || cfg.kie.gptModel,
-      effort,
-      // Retry transient kie failures (429/5xx): a single-shot call silently
-      // kills an entire batch. Verified 2026-08-05: blocks 3/4 failed with
-      // retries:0 while identical blocks passed — intermittent, not content.
-      // 150s default, not 240s: writer batches are capped at ~20 units and
-      // answer in well under a minute, so a batch still silent at 150s is
-      // stuck and failing fast leaves room for the retry. Callers with a
-      // genuinely large prompt (the planner: ~150k chars) pass their own,
-      // longer timeout — cutting them at 150s produced "неполный бриф".
-      retries: 1,
-      timeoutMs: timeoutMs || 150000,
-    });
-    if (forced.obj) {
-      if (usable(forced.obj)) return { obj: forced.obj, via: 'gpt-tool' };
-      partial = { obj: forced.obj, via: 'gpt-tool-incomplete' };
+  // Claude tier FIRST again (2026-09-08): on closerouter the Anthropic models
+  // are live, answer a forced tool call in seconds and never refuse that way.
+  // GPT (45-100s per call on the same gateway) is the second opinion. When the
+  // Claude tier is unreachable (kie-only install, endpoint outage) the order
+  // flips so the job does not burn wall-clock on a dead leg.
+  const claudeFirst = !ai.claudeLikelyDown();
+  const claudeLeg = async () => {
+    try {
+      const result = await ai.claudeToolJson({
+        system: ai.systemBlocks(system),
+        messages: [{ role: 'user', content: prompt }],
+        toolName,
+        description: 'Emit the complete validated JSON result.',
+        schema,
+        model: 'artifact',
+        maxTokens,
+        temperature: 0,
+        timeoutMs: timeoutMs || 240000,
+        retries: 1,
+      });
+      if (result.obj && result.stopReason !== 'max_tokens') {
+        if (usable(result.obj)) return { obj: result.obj, via: 'claude-tool' };
+        partial = partial || { obj: result.obj, via: 'claude-tool-incomplete' };
+      }
+    } catch (error) {
+      errors.push(`claude-leg: ${String(error && error.message || error).slice(0, 200)}`);
     }
-  } catch (error) {
-    errors.push(`gpt-leg: ${String(error && error.message || error).slice(0, 200)}`);
-  }
-
-  try {
-    const result = await kie.claudeToolJson({
-      system,
-      messages: [{ role: 'user', content: prompt }],
-      toolName,
-      description: 'Emit the complete validated JSON result.',
-      schema,
-      model: cfg.kie.claudeArtifactModel || cfg.kie.claudeStrongModel,
-      maxTokens,
-      temperature: 0,
-      timeoutMs: 180000,
-      retries: 0,
-    });
-    if (result.obj && result.stopReason !== 'max_tokens') {
-      if (usable(result.obj)) return { obj: result.obj, via: 'opus-tool' };
-      partial = { obj: result.obj, via: 'opus-tool-incomplete' };
+    return null;
+  };
+  const gptLeg = async () => {
+    try {
+      const forced = await ai.gptToolJson({
+        instructions: system + ' Emit exactly one complete tool payload. Every required array item and supplied ID is mandatory.',
+        input: prompt,
+        toolName,
+        description: 'Emit the complete validated JSON result.',
+        schema,
+        model: 'gptStrong',
+        effort,
+        // Retry transient failures (429/5xx): a single-shot call silently
+        // kills an entire batch. Callers with a genuinely large prompt (the
+        // planner: ~150k chars) pass their own, longer timeout.
+        retries: 1,
+        timeoutMs: timeoutMs || 300000,
+      });
+      if (forced.obj) {
+        if (usable(forced.obj)) return { obj: forced.obj, via: 'gpt-tool' };
+        partial = partial || { obj: forced.obj, via: 'gpt-tool-incomplete' };
+      }
+    } catch (error) {
+      errors.push(`gpt-leg: ${String(error && error.message || error).slice(0, 200)}`);
     }
-  } catch (error) {
-    errors.push(`claude-leg: ${String(error && error.message || error).slice(0, 200)}`);
+    return null;
+  };
+  for (const leg of (claudeFirst ? [claudeLeg, gptLeg] : [gptLeg, claudeLeg])) {
+    const hit = await leg();
+    if (hit) return hit;
   }
-
   const fallback = partial || { obj: null, via: 'none' };
   return { ...fallback, errors };
 }
@@ -574,9 +578,17 @@ async function rewriteBatch(units, brief, options) {
     // missing/rejected) is accepted here — the deterministic gate and the
     // tightening rounds handle the leftovers. isComplete is used only to
     // distinguish a full answer from a partial one for reporting.
+    // Structure AND content: an answer that returns every id but drops a
+    // protected number/placeholder is a partial that must reach the other
+    // family, not a "complete" result the gate silently rejects later.
     isComplete: obj => {
       const normalized = normalizeRewrites(obj, units);
-      return normalized.complete;
+      if (!normalized.complete) return false;
+      const byId = new Map(units.map(u => [String(u.gid || u.id || ''), u]));
+      return normalized.rewrites.every(item => {
+        const unit = byId.get(item.id);
+        return unit ? validateRewrite(unit, item).ok : false;
+      });
     },
   });
   return { ...normalizeRewrites(result.obj, units), via: result.via };
@@ -585,36 +597,56 @@ async function rewriteBatch(units, brief, options) {
 async function auditSite(sourceUnits, candidateUnits, brief, options) {
   const prompt = buildAuditPrompt(sourceUnits, candidateUnits, brief, options);
   const ids = (sourceUnits || []).map(u => String(u.gid || u.id || ''));
-  try {
-    const result = await kie.gptToolJson({
-      instructions: 'Perform an independent, skeptical QA comparison. Emit one complete tool payload. Write every human-readable field in Russian; do not rewrite the site and do not add commentary.',
+  const instructions = 'Perform an independent, skeptical QA comparison. Emit one complete tool payload. Write every human-readable field in Russian; do not rewrite the site and do not add commentary.';
+  // The auditor should not be the writer's own model family when a second
+  // family is available, so the independent verdict is really independent: on
+  // the closerouter path the writer is the Claude tier, so GPT audits first and
+  // Claude only covers a GPT failure; on kie the order is the reverse.
+  const gptLeg = async () => {
+    const result = await ai.gptToolJson({
+      instructions,
       input: prompt,
       toolName: 'emit_shortening_audit',
       description: 'Emit the complete independent shortening audit in Russian.',
       schema: AUDIT_SCHEMA,
-      // Same lesson as the planner: the audit prompt carries the whole source
-      // AND the whole candidate, and gpt-5-5 at "high" never returns on input
-      // that size — the audit came back empty and the job was stamped "review"
-      // for a review that never happened.
-      model: cfg.kie.gptArtifactModel || cfg.kie.gptStrongModel || cfg.kie.gptModel,
+      model: 'gptStrong',
+      // The audit prompt carries the whole source AND the whole candidate;
+      // high effort on input that size never returned on kie.
       effort: prompt.length > 40000 ? 'medium' : 'high',
       retries: 1,
       timeoutMs: 300000,
     });
-    if (!result || result.via !== 'tool') {
-      return {
-        ...normalizeAudit(null, ids),
-        via: `gpt-${String(result && result.via || 'none')}-rejected`,
-      };
-    }
+    if (!result || result.via !== 'tool') return { ...normalizeAudit(null, ids), via: `gpt-${String(result && result.via || 'none')}-rejected` };
     const normalized = normalizeAudit(result.obj, ids);
-    return {
-      ...normalized,
-      via: normalized.complete ? 'gpt-tool' : (result.obj ? 'gpt-tool-incomplete' : 'none'),
-    };
-  } catch {
-    return { ...normalizeAudit(null, ids), via: 'none' };
+    return { ...normalized, via: normalized.complete ? 'gpt-tool' : (result.obj ? 'gpt-tool-incomplete' : 'none') };
+  };
+  const claudeLeg = async () => {
+    const result = await ai.claudeToolJson({
+      system: ai.systemBlocks(instructions),
+      messages: [{ role: 'user', content: prompt }],
+      toolName: 'emit_shortening_audit',
+      description: 'Emit the complete independent shortening audit in Russian.',
+      schema: AUDIT_SCHEMA,
+      model: 'strong',
+      maxTokens: 8000,
+      temperature: 0,
+      timeoutMs: 300000,
+      retries: 1,
+    });
+    if (!result || result.via !== 'tool' || result.stopReason === 'max_tokens') return { ...normalizeAudit(null, ids), via: `claude-${String(result && result.via || 'none')}-rejected` };
+    const normalized = normalizeAudit(result.obj, ids);
+    return { ...normalized, via: normalized.complete ? 'claude-tool' : (result.obj ? 'claude-tool-incomplete' : 'none') };
+  };
+  const legs = ai.useCloserouter() ? [gptLeg, claudeLeg] : [claudeLeg, gptLeg];
+  let last = null;
+  for (const leg of legs) {
+    try {
+      const r = await leg();
+      if (r.complete) return r;
+      last = last || r;
+    } catch { /* next leg */ }
   }
+  return last || { ...normalizeAudit(null, ids), via: 'none' };
 }
 
 module.exports = {

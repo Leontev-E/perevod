@@ -2,10 +2,18 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+{
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  // Own DATA_DIR per test process: settings.json must not be shared with
+  // other test files running in parallel.
+  process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'perevod-test-'));
+}
 const fs = require('fs');
 const path = require('path');
 
-const kie = require('../src/kie');
+const kie = require('../src/ai');
 const cfg = require('../src/config');
 const textAgent = require('../src/agents/textAgent');
 

@@ -10,7 +10,9 @@ const jobsStore = require('./jobs');
 const pipeline = require('./pipeline');
 const shortenPipeline = require('./shortenPipeline');
 const settings = require('./settings');
+const ai = require('./ai');
 const kie = require('./kie');
+const closerouter = require('./closerouter');
 const { stripPhpSafe } = require('./extract/mask');
 const { defaultsFor } = require('./util/lang');
 const { parseUploadParams } = require('./uploadParams');
@@ -103,41 +105,49 @@ app.get('/logout', (req, res) => { res.clearCookie('auth'); res.redirect('/login
 // turns into a call per request, and a probe failure just hides the banner.
 const balanceCache = { at: 0, value: null };
 async function cachedBalance() {
-  if (!settings.hasKieKey()) return null;
+  if (!settings.hasTextProvider()) return null;
   if (Date.now() - balanceCache.at < 60000) return balanceCache.value;
-  try { balanceCache.value = await kie.getBalance({ timeoutMs: 8000 }); }
+  try { balanceCache.value = await ai.getBalance({ timeoutMs: 8000 }); }
   catch { balanceCache.value = null; }
   balanceCache.at = Date.now();
   return balanceCache.value;
 }
+function pageState(balance) {
+  return { hasKey: settings.hasTextProvider(), balance, provider: ai.textProvider(), hasImageKey: settings.hasKieKey() };
+}
 
-// ---- settings (kie.ai API key) ----
+// ---- settings (API keys) ----
+// closerouter.dev pays for every text/vision model; kie.ai for image edits.
 app.get('/settings', requireAuth, async (req, res) => {
-  let balances = [];
-  try { balances = await kie.getBalances({ timeoutMs: 10000 }); } catch { balances = []; }
+  const [closerouterBalances, kieBalances] = await Promise.all([
+    closerouter.getBalances({ timeoutMs: 10000 }).catch(() => []),
+    kie.getBalances({ timeoutMs: 10000 }).catch(() => []),
+  ]);
   res.send(ui.settingsPage({
-    masked: settings.maskedKieKey(), saved: req.query.saved, nokey: req.query.nokey,
-    balances,
+    saved: req.query.saved, nokey: req.query.nokey,
+    closerouterMasked: settings.maskedCloserouterKey(), closerouterBalances,
+    kieMasked: settings.maskedKieKey(), kieBalances,
+    provider: ai.textProvider(),
   }));
 });
 app.post('/settings', requireAuth, (req, res) => {
-  // One key per line (or comma separated): the pool fails over when the first
-  // account runs out of credits.
+  // One key per line (or comma separated): a pool fails over when the first
+  // account runs out of credits. An empty field leaves that provider as is.
+  const cr = String(req.body.closerouterKey || '').trim();
+  if (cr) settings.setCloserouterKeys(cr.split(/[\s,]+/));
   const raw = String(req.body.kieKey || '').trim();
-  if (raw) {
-    settings.setKieKeys(raw.split(/[\s,]+/));
-    balanceCache.at = 0;
-  }
+  if (raw) settings.setKieKeys(raw.split(/[\s,]+/));
+  if (cr || raw) balanceCache.at = 0;
   res.redirect('/settings?saved=1');
 });
 
 // ---- pages ----
-app.get('/', requireAuth, async (req, res) => res.send(ui.uploadPage({ hasKey: settings.hasKieKey(), balance: await cachedBalance() })));
-app.get('/shorten', requireAuth, async (req, res) => res.send(ui.shortenPage({ hasKey: settings.hasKieKey(), balance: await cachedBalance() })));
+app.get('/', requireAuth, async (req, res) => res.send(ui.uploadPage(pageState(await cachedBalance()))));
+app.get('/shorten', requireAuth, async (req, res) => res.send(ui.shortenPage(pageState(await cachedBalance()))));
 
 const uploadFields = upload.fields([{ name: 'archive', maxCount: 1 }, { name: 'offerPhotos', maxCount: 8 }]);
 app.post('/upload', requireAuth, uploadFields, (req, res) => {
-  if (!settings.hasKieKey()) return res.redirect('/settings?nokey=1');
+  if (!settings.hasTextProvider()) return res.redirect('/settings?nokey=1');
   const archive = req.files && req.files.archive && req.files.archive[0];
   if (!archive) return res.status(400).send('Нет файла архива');
   const params = parseUploadParams(req.body);
@@ -159,7 +169,7 @@ app.post('/upload', requireAuth, uploadFields, (req, res) => {
 
 const shortenUpload = upload.single('archive');
 app.post('/shorten-upload', requireAuth, shortenUpload, (req, res) => {
-  if (!settings.hasKieKey()) return res.redirect('/settings?nokey=1');
+  if (!settings.hasTextProvider()) return res.redirect('/settings?nokey=1');
   if (!req.file) return res.status(400).send('Нет файла архива');
   let params;
   try {
@@ -258,7 +268,9 @@ app.get('/original/:id/*', requireAuth, (req, res) => {
 });
 
 app.listen(cfg.port, () => {
-  console.log(`[perevod] listening on :${cfg.port}  data=${cfg.dataDir}  model(text)=${cfg.kie.claudeModel} model(orch)=${cfg.kie.gptModel} model(img)=${cfg.kie.imageModel}`);
-  if (!cfg.kie.key) console.warn('[perevod] WARNING: KIE_API_KEY is empty');
+  const m = cfg.closerouter.models;
+  console.log(`[perevod] listening on :${cfg.port}  data=${cfg.dataDir}  text=${ai.textProvider()} model(text)=${m.text} model(strong)=${m.strong} model(gpt)=${m.gpt} model(img)=${cfg.kie.imageModel}`);
+  if (!settings.hasCloserouterKey()) console.warn('[perevod] WARNING: no closerouter.dev key — text runs on kie.ai only');
+  if (!settings.hasKieKey()) console.warn('[perevod] WARNING: no kie.ai key — images will not be edited');
   jobsStore.startGc();
 });

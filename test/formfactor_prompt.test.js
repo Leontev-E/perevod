@@ -2,6 +2,14 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+{
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  // Own DATA_DIR per test process: settings.json must not be shared with
+  // other test files running in parallel.
+  process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'perevod-test-'));
+}
 const fs = require('node:fs');
 const path = require('node:path');
 const { formFactorDirective } = require('../src/formfactor');
@@ -73,7 +81,7 @@ test('whole-site artifact explicitly extracts source GEO replacements', () => {
 });
 
 test('whole-site artifact marks a persistently failing shard as incomplete', async () => {
-  const kie = require('../src/kie');
+  const kie = require('../src/ai');
   const oldClaude = kie.claudeToolJson;
   const oldGpt = kie.gptToolJson;
   const controller = require('../src/agents/controller');
@@ -118,14 +126,16 @@ test('image analysis has a strong-model fallback and reports unverified images',
   const imageSource = fs.readFileSync(path.join(root, 'agents', 'imageAgent.js'), 'utf8');
   const pipelineSource = fs.readFileSync(path.join(root, 'pipeline.js'), 'utf8');
 
-  assert.match(imageSource, /claudeStrongModel/);
+  assert.match(imageSource, /'strong'/);
   assert.match(pipelineSource, /imageUnverified/);
 });
 
 test('form-factor analysis falls back to the orchestrator and marks total failure', async () => {
-  const kie = require('../src/kie');
+  const kie = require('../src/ai');
   const oldClaude = kie.claudeToolJson;
   const oldOrchestrate = kie.orchestrateJson;
+  const oldGpt = kie.gptToolJson;
+  kie.gptToolJson = async () => { throw new Error('gpt leg unavailable in this test'); };
   const controller = require('../src/agents/controller');
   try {
     kie.claudeToolJson = async () => { throw new Error('tool did not answer'); };
@@ -159,13 +169,16 @@ test('form-factor analysis falls back to the orchestrator and marks total failur
   } finally {
     kie.claudeToolJson = oldClaude;
     kie.orchestrateJson = oldOrchestrate;
+    kie.gptToolJson = oldGpt;
   }
 });
 
 test('form-factor analysis rejects a semantically wrong primary target before fallback', async () => {
-  const kie = require('../src/kie');
+  const kie = require('../src/ai');
   const oldClaude = kie.claudeToolJson;
   const oldOrchestrate = kie.orchestrateJson;
+  const oldGpt = kie.gptToolJson;
+  kie.gptToolJson = async () => { throw new Error('gpt leg unavailable in this test'); };
   const controller = require('../src/agents/controller');
   try {
     kie.claudeToolJson = async () => ({
@@ -205,13 +218,16 @@ test('form-factor analysis rejects a semantically wrong primary target before fa
   } finally {
     kie.claudeToolJson = oldClaude;
     kie.orchestrateJson = oldOrchestrate;
+    kie.gptToolJson = oldGpt;
   }
 });
 
 test('custom form factor is accepted only when two independent agents agree', async () => {
-  const kie = require('../src/kie');
+  const kie = require('../src/ai');
   const oldClaude = kie.claudeToolJson;
   const oldOrchestrate = kie.orchestrateJson;
+  const oldGpt = kie.gptToolJson;
+  kie.gptToolJson = async () => { throw new Error('gpt leg unavailable in this test'); };
   const controller = require('../src/agents/controller');
   const artifact = target => ({
     sourceProductForms: ['capsules'],
@@ -255,5 +271,6 @@ test('custom form factor is accepted only when two independent agents agree', as
   } finally {
     kie.claudeToolJson = oldClaude;
     kie.orchestrateJson = oldOrchestrate;
+    kie.gptToolJson = oldGpt;
   }
 });

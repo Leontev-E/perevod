@@ -5,7 +5,7 @@
 // one regex, we let Claude READ the script and return exact find→replace edits to
 // apply the new discount/prices/offer — then we apply them deterministically and
 // re-parse with acorn so a bad edit can never ship broken JS.
-const kie = require('../kie');
+const ai = require('../ai');
 const { parse } = require('../extract/js');
 const { formFactorDirective } = require('../formfactor');
 
@@ -44,7 +44,7 @@ JavaScript:
 ${code.slice(0, 16000)}`;
   let edits = [];
   try {
-    const { obj } = await kie.orchestrateJson({ instructions: INSTR, input, effort: 'low' });
+    const { obj } = await ai.orchestrateJson({ instructions: INSTR, input, effort: 'low' });
     if (obj && Array.isArray(obj.edits)) edits = obj.edits.filter(e => e && typeof e.find === 'string' && typeof e.replace === 'string' && e.find.length >= 2);
   } catch { return { code, edits: 0 }; }
   if (!edits.length) return { code, edits: 0 };
