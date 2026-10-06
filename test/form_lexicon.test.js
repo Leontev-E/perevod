@@ -105,3 +105,55 @@ test('a form stem inside another word is not a match', () => {
   const hits = lexicon.familiesInText('Take two capsules daily.');
   assert.deepEqual(hits.map(h => h.term), ['capsules']);
 });
+
+test('words that only START like a form word are not form words (real landings)', () => {
+  // Each of these was a hit on a real offer archive before 2026-09-23.
+  const falseFriends = [
+    'prosztata', 'prosztatitis', 'prosztatamirigy', // hu: prostate  (pl "prosz(ek)" powder)
+    'tapasztalták',                                // hu: they experienced (tapasz = patch)
+    'proszę', 'proszą',                            // pl: please / they ask
+    'masculina', 'masculino', 'maschile',          // es/it: masculine (pl "maść")
+    'kremzlė', 'kremzlių',                         // lt: cartilage (krem = cream)
+    'geležiniu', 'zelżało',                        // lt: iron, pl: eased (gel, żel)
+    'tasakaalustatud',                             // et: balanced (tasak = sachet)
+    'мастопатия', 'маст',                          // mastopathy; uz: drunk
+    'Кремер', 'Кремль', 'кремний', 'капкан', 'свечение',
+  ];
+  for (const word of falseFriends) {
+    assert.deepEqual(lexicon.familiesInText(`x ${word} y`, { families: null }), [], word);
+    assert.equal(formFamily(word), '', word);
+  }
+});
+
+test('the real form words next to those false friends still count', () => {
+  const cases = {
+    tapasz: 'patch', tapaszok: 'patch', proszek: 'powder', proszku: 'powder',
+    'maść': 'ointment', 'maści': 'ointment', 'maścią': 'ointment', 'мазі': 'ointment',
+    'żel': 'gel', 'żele': 'gel', 'геллар': 'gel', 'кремлар': 'cream', 'kremlar': 'cream',
+    tasak: 'sachet', 'капки': 'drops', 'свечи': 'suppository',
+  };
+  for (const [word, family] of Object.entries(cases)) assert.equal(formFamily(word), family, word);
+});
+
+test('the prostate page from job sjXPbZh7IJgY yields no form evidence', () => {
+  const evidence = deriveFormEvidence([
+    'Visszaáll a prosztata működése (ennek következtében a férfiaknak visszatér a potenciája).',
+    'Pontosan a prosztatamirigy öregedése miatt alakul ki a krónikus prosztatitis.',
+    'A prosztatitis elmúlik, ezt tapasztalták a betegek is.',
+  ], UZ);
+  assert.deepEqual(evidence.sourceProductForms, []);
+  assert.deepEqual(evidence.sourceFamilies, []);
+});
+
+test('the target form counts when case endings are glued on (Uzbek)', () => {
+  const formFactor = normalizeFormArtifact({
+    sourceProductForms: ['kapszula'],
+    targetProductForm: 'томчилар',
+    targetProductFormVariants: ['томчилар'],
+  }, 'капли', { params: { ...UZ, offerForm: 'капли' } });
+  const result = verifyFormFactor({
+    a: 'Neyrogrin томчиларини йўриқномага мувофиқ қабул қилинг.',
+  }, { formFactor }, { ...UZ, offerForm: 'капли' });
+  assert.equal(result.targetMentions, 1);
+  assert.equal(result.targetMissing, false);
+});

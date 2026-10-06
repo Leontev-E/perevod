@@ -109,7 +109,7 @@ test('a second key takes over when the first one is out of credits', { concurren
   }
 });
 
-test('the credits endpoint shape {data:{total_credits,total_usage}} becomes a remaining balance', { concurrency: false }, async () => {
+test('the credits endpoint shape {data:{total_credits,total_usage}}: total_credits IS the balance', { concurrency: false }, async () => {
   const previousFetch = global.fetch;
   global.fetch = async () => reply(200, { data: { total_credits: 143.064, total_usage: 0.864 } });
   try {
@@ -117,12 +117,19 @@ test('the credits endpoint shape {data:{total_credits,total_usage}} becomes a re
       const c = await closerouter.getCredits();
       assert.equal(c.total, 143.064);
       assert.equal(c.used, 0.864);
-      assert.ok(Math.abs(c.remaining - 142.2) < 0.001);
+      assert.ok(Math.abs(c.remaining - 143.064) < 0.001);
       const budget = await closerouter.checkBudget();
       assert.equal(budget.ok, true);
       assert.ok(budget.balance > 100);
     });
-    global.fetch = async () => reply(200, { data: { total_credits: 10, total_usage: 10 } });
+    // Real 2026-10-06 shape: lifetime usage above the balance must NOT read as negative.
+    global.fetch = async () => reply(200, { data: { total_credits: 41.76864255, total_usage: 102.15926443 } });
+    await withKeys(['closerouter_test'], async () => {
+      const budget = await closerouter.checkBudget();
+      assert.equal(budget.ok, true);
+      assert.ok(Math.abs(budget.balance - 41.7686) < 0.001);
+    });
+    global.fetch = async () => reply(200, { data: { total_credits: 0, total_usage: 10 } });
     await withKeys(['closerouter_test'], async () => {
       const budget = await closerouter.checkBudget();
       assert.equal(budget.ok, false);

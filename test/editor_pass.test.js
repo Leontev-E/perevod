@@ -63,12 +63,14 @@ test('quality mode runs the second review on the strong tier', async () => {
   assert.match(sys, /second, senior/);
 });
 
-test('the pipeline wires the editor pass (full fragments, quality = second pass) instead of the truncated polish', () => {
+test('the pipeline wires the editor pass (full fragments, quality = one review on the strong tier) instead of the truncated polish', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'pipeline.js'), 'utf8');
   assert.match(source, /controller\.reviewFile\(/);
   assert.match(source, /src: String\(u\.text\), cur: String\(map\[u\.id\]\)/);
   assert.doesNotMatch(source, /slice\(0, 300\)/);
-  assert.match(source, /params\.qualityMode \? \[\{ strong: false \}, \{ strong: true \}\]/);
+  // One review; quality mode runs it on the strong tier rather than adding a
+  // second sequential pass (two passes held a job for 20 minutes).
+  assert.match(source, /const passes = \[\{ strong: !!params\.qualityMode \}\]/);
   // The site artifact now carries the page story every batch translates with.
   const ctrl = fs.readFileSync(path.join(__dirname, '..', 'src', 'agents', 'controller.js'), 'utf8');
   assert.match(ctrl, /pageSummary/);

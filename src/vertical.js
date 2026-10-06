@@ -229,22 +229,24 @@ function scanVerticalResidue(texts, terms, { allow = [] } = {}) {
 // chosen the new name — every occurrence, in every fragment, identically.
 function renameOffer(map, units, oldNames, newName) {
   const target = String(newName || '').trim();
-  const names = [...new Set((Array.isArray(oldNames) ? oldNames : [])
-    .map(n => String(n || '').trim())
-    .filter(n => n.length >= 4 && n.toLocaleLowerCase() !== target.toLocaleLowerCase()))]
-    .sort((a, b) => b.length - a.length);
+  const names = offerNamesToReplace(oldNames, target);
   if (!target || !names.length) return { hits: 0, names: [] };
-  const patterns = names.map(name => {
-    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    try { return new RegExp(`(?<![\\p{L}\\p{N}])${esc}(?![\\p{L}\\p{N}])`, 'giu'); }
-    catch { return new RegExp(esc, 'gi'); }
-  });
+  const patterns = names.map(name => ({ name, re: offerNamePattern(name) }));
   let hits = 0;
   for (const unit of units || []) {
     const current = Object.prototype.hasOwnProperty.call(map, unit.gid) ? map[unit.gid] : unit.text;
     if (typeof current !== 'string' || !current) continue;
     let next = current;
-    for (const re of patterns) next = next.replace(re, target);
+    for (const { name, re } of patterns) {
+      next = next.replace(re, (match, suffix) => {
+        const tail = suffix || '';
+        // An inflected brand («Кардиотенсива») keeps its ending only when both
+        // names end in a consonant of that alphabet; otherwise it is left for
+        // the final residue check rather than glued into a misspelling.
+        if (tail && !carriesSuffix(name, target, tail)) return match;
+        return caseLike(match.slice(0, match.length - tail.length), target) + tail;
+      });
+    }
     if (next === current) continue;
     // The same gate as any other rewrite: placeholders, markup and links intact.
     const check = validateVerticalRewrite({ text: current }, next);
@@ -253,6 +255,66 @@ function renameOffer(map, units, oldNames, newName) {
     hits++;
   }
   return { hits, names };
+}
+
+function offerNamesToReplace(oldNames, target) {
+  const lower = String(target || '').trim().toLocaleLowerCase();
+  return [...new Set((Array.isArray(oldNames) ? oldNames : [])
+    .map(n => String(n || '').trim())
+    .filter(n => n.length >= 4 && n.toLocaleLowerCase() !== lower))]
+    .sort((a, b) => b.length - a.length);
+}
+
+// The name as a whole word, optionally followed by a short case ending. A short
+// name takes no ending: «Artro» + «sis» is another word, not the brand.
+function offerNamePattern(name) {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const ending = name.length >= 6 ? '(\\p{L}{1,3})?' : '()';
+  try { return new RegExp(`(?<![\\p{L}\\p{N}])${esc}${ending}(?![\\p{L}\\p{N}])`, 'giu'); }
+  catch { return new RegExp(`${esc}()`, 'gi'); }
+}
+
+const VOWELS = /[aeiouyáéíóöőúüűàèìòùâêîôûäëïÿąęаеёиоуыэюяіїєўъьй]$/i;
+function scriptOf(ch) {
+  if (/\p{Script=Cyrillic}/u.test(ch)) return 'cyr';
+  if (/\p{Script=Latin}/u.test(ch)) return 'lat';
+  return 'other';
+}
+function carriesSuffix(oldName, target, suffix) {
+  const a = oldName.slice(-1), b = target.slice(-1), c = suffix.slice(0, 1);
+  if (!/\p{L}/u.test(a) || !/\p{L}/u.test(b)) return false;
+  if (VOWELS.test(a) || VOWELS.test(b)) return false;
+  const script = scriptOf(c);
+  return script !== 'other' && scriptOf(a) === script && scriptOf(b) === script;
+}
+
+// «CARDIOTENSIVE» in a heading becomes «NORMOTON», not «Normoton».
+function caseLike(found, target) {
+  const letters = found.replace(/[^\p{L}]/gu, '');
+  if (letters.length >= 2 && letters === letters.toLocaleUpperCase() && letters !== letters.toLocaleLowerCase()) {
+    return target.toLocaleUpperCase();
+  }
+  return target;
+}
+
+// Old product names still on the finished page: every whole-word or inflected
+// occurrence, counted per text. What renameOffer could not replace safely
+// ends up here and the archive asks for a look.
+function scanOfferNameResidue(texts, oldNames, newName) {
+  const names = offerNamesToReplace(oldNames, newName);
+  const hits = [];
+  if (!names.length) return { residue: 0, hits };
+  const patterns = names.map(name => ({ name, re: offerNamePattern(name) }));
+  const entries = Array.isArray(texts) ? texts.map((t, i) => [String(i), t]) : Object.entries(texts || {});
+  for (const [gid, text] of entries) {
+    const s = String(text || '');
+    for (const { name, re } of patterns) {
+      re.lastIndex = 0;
+      const m = re.exec(s);
+      if (m) { hits.push({ gid, name, found: m[0] }); break; }
+    }
+  }
+  return { residue: hits.length, hits };
 }
 
 // Sign-off gate: unresolved old-vertical residue or an adaptation that never
@@ -272,7 +334,7 @@ function enforceVerticalSignoff(signoff, report) {
 }
 
 module.exports = {
-  parseVerticalParams, verticalEnabled, verticalDirective,
+  parseVerticalParams, verticalEnabled, verticalDirective, scanOfferNameResidue,
   isEligibleUnit, hasProseWords, isCommercialValue, validateVerticalRewrite, applyVerticalRewrites,
   scanVerticalResidue, compileTerms, enforceVerticalSignoff, wordCount, isGenericHealthTerm, renameOffer,
   NOTES_MAX, NAME_MAX,

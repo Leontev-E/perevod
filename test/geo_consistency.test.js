@@ -116,3 +116,34 @@ test('GEO replacements are one-pass and cannot cascade through another source ru
   geo.enforceGeoConsistency(translations, brief);
   assert.equal(translations.a, 'Delivery: Spain');
 });
+
+test('the GEO postflight reads what a visitor sees, not tracking ids or code comments (job 1UiXlhFuqWFp)', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { collectVisibleText } = require('../src/pipeline');
+  const { verifyGeoConsistency } = require('../src/geoConsistency');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'geo-visible-'));
+  fs.writeFileSync(path.join(root, 'index.html'), `<html><body><p>Ўзбекистон бўйлаб етказиб бериш.</p>
+    <script>const hidden = [{ name: 'adset_id', value: 'SL_HU_61%28nstov%29_1' }];</script></body></html>`);
+  fs.writeFileSync(path.join(root, 'dates.js'), "switch (lang) { case 'en': // USA\n months = ['январ']; }");
+  const brief = { geoReplacements: [{ source: 'HU', target: 'UZ' }, { source: 'USA', target: 'Ўзбекистон' }, { source: 'Magyarország', target: 'Ўзбекистон' }] };
+  assert.equal(verifyGeoConsistency(collectVisibleText(root), brief).residue, 0);
+  fs.writeFileSync(path.join(root, 'index.html'), '<html><body><p>Szállítás Magyarország egész területén.</p></body></html>');
+  assert.equal(verifyGeoConsistency(collectVisibleText(root), brief).residue, 1);
+});
+
+test('the brand is put back letter for letter when its tail was rewritten in Cyrillic', () => {
+  const { repairBrandSpelling } = require('../src/pipeline');
+  assert.equal(repairBrandSpelling('Neyrogrинни бепул олиш имконияти', 'Neyrogrin'), 'Neyrogrinни бепул олиш имконияти');
+  assert.equal(repairBrandSpelling('Neyrogrin томчилари', 'Neyrogrin'), 'Neyrogrin томчилари');
+  assert.equal(repairBrandSpelling('Neyrogrinни', 'Neyrogrin'), 'Neyrogrinни');
+  assert.equal(repairBrandSpelling('Нейрогрин', 'Neyrogrin'), 'Нейрогрин');
+});
+
+test('a Latin case ending after the brand is written in Cyrillic on a Cyrillic page (job moPO1Til7LGA)', () => {
+  const { cyrillicBrandSuffix } = require('../src/pipeline');
+  assert.equal(cyrillicBrandSuffix('Neyrogrinni oling, Neyrogrinning tarkibi', 'Neyrogrin'), 'Neyrogrinни oling, Neyrogrinнинг tarkibi');
+  assert.equal(cyrillicBrandSuffix('Neyrogrindan va Neyrogrin', 'Neyrogrin'), 'Neyrogrinдан va Neyrogrin');
+  assert.equal(cyrillicBrandSuffix('Neyrogrinни', 'Neyrogrin'), 'Neyrogrinни');
+});

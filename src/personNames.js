@@ -15,6 +15,11 @@
 // Both are identity problems, not translation problems, so they are fixed here
 // deterministically: one target per person, and never the same target for two
 // different people.
+//
+// A third one, job sjXPbZh7IJgY (2026-09-23): 25 of 27 people written with a
+// first name AND a surname ("Georgina Balla") came back as a bare first name
+// ("Гулнора"). A person keeps the shape the page gives them, with a surname of
+// their gender.
 
 const CYR_TO_LAT = {
   а: 'a', б: 'b', в: 'v', г: 'g', ғ: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z',
@@ -84,66 +89,164 @@ function sameIdentity(a, b) {
   return similarity(a, b) >= 0.8;
 }
 
+// Titles and roles around a name are not part of it.
+const TITLE_RE = /^(?:dr|drs|prof|doc|mr|mrs|ms|mme|mlle|sr|sra|pan|pani|p|mgr|ing|ifj|id|özv|dott|avv|herr|frau|doktor|professor|professzor|доктор|профессор|проф|д-р|г-н|г-жа)$/iu;
+const NAME_WORD_RE = /^\p{Lu}[\p{L}\p{M}'’-]+$/u;
+const INITIAL_RE = /^\p{Lu}\.$/u;
+
+function nameTokens(value) {
+  return clean(value).replace(/[,:;!?()"«»„“”]/g, ' ').split(/\s+/).filter(Boolean);
+}
+
+// How the page writes a person, taken from the most complete mention:
+//  'full'    first name + surname   ("Georgina Balla", "Merkely Béla")
+//  'initial' first name + initial   ("Anna K.")
+//  'first'   one name word          ("Anna", "Dr. Kowalski")
+function nameShape(mentions) {
+  let shape = 'first';
+  for (const mention of Array.isArray(mentions) ? mentions : [mentions]) {
+    const tokens = nameTokens(mention);
+    const names = tokens.filter(t => NAME_WORD_RE.test(t.replace(/\.$/, '')) && !TITLE_RE.test(t.replace(/\.$/, '')) && !INITIAL_RE.test(t));
+    if (names.length >= 2) return 'full';
+    if (names.length === 1 && tokens.some(t => INITIAL_RE.test(t))) shape = 'initial';
+  }
+  return shape;
+}
+
+function normalizeGender(value) {
+  const v = clean(value).toLowerCase();
+  if (/^(f|female|woman|w|ж|жен)/.test(v)) return 'female';
+  if (/^(m|male|man|м|муж)/.test(v)) return 'male';
+  return '';
+}
+
+// Last-resort guess from a local first name: -а/-я/-a is feminine in most of
+// the languages this tool writes (Мадина, Гулнора, Anna), with the usual male
+// exceptions.
+const MALE_A_NAMES = new Set(['абдулла', 'муса', 'мустафа', 'никита', 'илья', 'фома', 'кузьма', 'лука', 'саша', 'миша', 'ваня', 'коля', 'дима', 'andrea', 'luca', 'nicola', 'mattia', 'elia', 'akira']);
+function guessGender(firstName) {
+  const name = clean(firstName).split(/\s+/)[0].toLocaleLowerCase();
+  if (!name) return '';
+  if (MALE_A_NAMES.has(name)) return 'male';
+  return /[ая]$|a$/u.test(name) ? 'female' : 'male';
+}
+
+// Surnames in the pool are usually given in one gender. The feminine form in
+// these languages is regular enough to derive: Каримов -> Каримова,
+// Kowalski -> Kowalska, Novák stays Novák (no rule -> unchanged).
+function surnameFor(surname, gender) {
+  let s = clean(surname);
+  if (!s) return '';
+  // normalize to the masculine form first
+  if (/(ова|ева|ёва|ина)$/u.test(s)) s = s.slice(0, -1);
+  else if (/(ова|ева)$/iu.test(s)) s = s.slice(0, -1);
+  else if (/(ova|eva)$/.test(s)) s = s.slice(0, -1);
+  else if (/(ska|cka|dzka)$/.test(s)) s = s.slice(0, -1) + 'i';
+  else if (/(ская|цкая)$/u.test(s)) s = s.slice(0, -2) + 'ий';
+  if (gender !== 'female') return s;
+  if (/(ов|ев|ёв|ин)$/u.test(s)) return s + 'а';
+  if (/(ov|ev)$/.test(s)) return s + 'a';
+  if (/(ski|cki|dzki)$/.test(s)) return s.slice(0, -1) + 'a';
+  if (/(ский|цкий)$/u.test(s)) return s.slice(0, -2) + 'ая';
+  return s;
+}
+
 function namePool(localeRules) {
   const lr = localeRules && typeof localeRules === 'object' ? localeRules : {};
   const first = (Array.isArray(lr.nameExamples) ? lr.nameExamples : []).map(clean).filter(Boolean);
   const last = (Array.isArray(lr.surnameExamples) ? lr.surnameExamples : []).map(clean).filter(Boolean);
-  const pool = [];
-  for (const name of first) {
-    // A pool entry mirrors the shape the page uses: a bare first name works for
-    // a review signature, a full name for an expert.
-    pool.push({ full: last.length ? `${name} ${last[pool.length % last.length]}` : name, first: name });
-  }
-  return pool;
+  return { first: [...new Set(first)], last: [...new Set(last.map(n => surnameFor(n, 'male')))] };
 }
 
-// Pick a replacement identity that is not in use yet, keeping the number of
-// words the original target had (a signature stays a signature).
-function pickFree(pool, used, words) {
-  for (const entry of pool) {
-    const candidate = words >= 2 && entry.full ? entry.full : entry.first;
-    if (!candidate) continue;
+// A surname for this person: the pool's surnames in turn, in the person's
+// gender, preferring one no other person on the page carries yet.
+function pickSurname(pool, usedSurnames, gender) {
+  const list = pool.last;
+  if (!list.length) return '';
+  const free = list.find(n => !usedSurnames.has(n.toLocaleLowerCase()));
+  const base = free || list[usedSurnames.size % list.length];
+  usedSurnames.add(base.toLocaleLowerCase());
+  return surnameFor(base, gender);
+}
+
+// Pick a replacement identity that is not in use yet, in the person's gender
+// and in the shape the page uses (a signature stays a signature).
+function pickFree(pool, used, shape, gender, usedSurnames = new Set()) {
+  const wanted = gender || '';
+  const firsts = pool.first.filter(n => !wanted || guessGender(n) === wanted);
+  for (const first of (firsts.length ? firsts : pool.first)) {
+    let candidate = first;
+    if (shape === 'full') {
+      const surname = pickSurname(pool, usedSurnames, wanted || guessGender(first));
+      if (surname) candidate = `${first} ${surname}`;
+    } else if (shape === 'initial') {
+      const surname = pool.last[usedSurnames.size % Math.max(1, pool.last.length)] || '';
+      if (surname) candidate = `${first} ${surname[0]}.`;
+    }
     if (used.has(candidate.toLocaleLowerCase())) continue;
     return candidate;
-  }
-  // Pool exhausted: recombine a free first name with a different surname before
-  // giving up (a landing rarely has more people than the pool can cover).
-  for (const entry of pool) {
-    for (const other of pool) {
-      const surname = other.full && other.full !== other.first ? other.full.split(/\s+/).slice(1).join(' ') : '';
-      if (!surname) continue;
-      const candidate = `${entry.first} ${surname}`;
-      if (!used.has(candidate.toLocaleLowerCase())) return candidate;
-    }
   }
   return '';
 }
 
-// persons: [{ mentions: [...], target }] as produced by the analysis pass.
-// Returns the same shape with a unique, actually-localized target per person,
-// plus a list of the changes for the job report.
+// Give a one-word target the surname (or initial) the page's shape asks for.
+function fitShape(target, shape, gender, pool, used, usedSurnames) {
+  const current = nameShape([target]);
+  if (shape === current || shape === 'first' || !pool.last.length) return target;
+  const first = clean(target).split(/\s+/)[0];
+  const g = gender || guessGender(first);
+  if (shape === 'initial' && current === 'first') {
+    const surname = surnameFor(pool.last[usedSurnames.size % pool.last.length], g);
+    return `${first} ${surname[0]}.`;
+  }
+  if (shape === 'full') {
+    for (let i = 0; i < pool.last.length + 1; i++) {
+      const surname = pickSurname(pool, usedSurnames, g);
+      const candidate = `${first} ${surname}`;
+      if (!used.has(candidate.toLocaleLowerCase())) return candidate;
+    }
+  }
+  return target;
+}
+
+// persons: [{ mentions: [...], target, gender? }] as produced by the analysis
+// pass. Returns the same shape with a unique, actually-localized target per
+// person in the shape the page uses, plus a list of the changes for the report.
 function assignPersonTargets(persons, localeRules) {
   const pool = namePool(localeRules);
   const used = new Set();
+  const usedSurnames = new Set();
   const changes = [];
   const out = [];
-  for (const person of Array.isArray(persons) ? persons : []) {
-    const mentions = (Array.isArray(person && person.mentions) ? person.mentions : []).map(clean).filter(Boolean);
-    let target = clean(person && person.target);
+  const list = (Array.isArray(persons) ? persons : []).filter(Boolean);
+  // Surnames the plan already gives out are taken before any are added.
+  for (const person of list) {
+    const words = clean(person.target).split(/\s+/);
+    if (words.length >= 2) usedSurnames.add(surnameFor(words[words.length - 1], 'male').toLocaleLowerCase());
+  }
+  for (const person of list) {
+    const mentions = (Array.isArray(person.mentions) ? person.mentions : []).map(clean).filter(Boolean);
+    let target = clean(person.target);
     if (!target || !mentions.length) continue;
-    const words = target.split(/\s+/).filter(Boolean).length;
+    const shape = nameShape(mentions);
+    const gender = normalizeGender(person.gender) || guessGender(target);
 
     const transliterated = mentions.some(m => looksTransliterated(m, target));
     const collides = used.has(target.toLocaleLowerCase());
     if (transliterated || collides) {
-      const replacement = pickFree(pool, used, words);
+      const replacement = pickFree(pool, used, shape === 'first' ? (nameShape([target]) === 'full' ? 'full' : 'first') : shape, gender, usedSurnames);
       if (replacement) {
         changes.push({ mentions, from: target, to: replacement, reason: transliterated ? 'transliterated' : 'collision' });
         target = replacement;
       }
     }
+    const fitted = fitShape(target, shape, gender, pool, used, usedSurnames);
+    if (fitted !== target) {
+      changes.push({ mentions, from: target, to: fitted, reason: shape === 'full' ? 'surname-missing' : 'initial-missing' });
+      target = fitted;
+    }
     used.add(target.toLocaleLowerCase());
-    out.push({ mentions, target });
+    out.push(gender ? { mentions, target, gender } : { mentions, target });
   }
   return { persons: out, changes, assigned: [...used] };
 }
@@ -168,7 +271,7 @@ function reconcileAuditReplacements(replacements, assigned, localeRules) {
     const previous = byTarget.get(key);
     if (previous && !sameIdentity(previous, from)) {
       // A second, different person is being renamed to the same name.
-      const replacement = pickFree(pool, used, to.split(/\s+/).length);
+      const replacement = pickFree(pool, used, nameShape([to]), guessGender(to));
       if (!replacement) { merges++; continue; }
       merges++;
       used.add(replacement.toLocaleLowerCase());
@@ -191,4 +294,7 @@ module.exports = {
   assignPersonTargets,
   reconcileAuditReplacements,
   namePool,
+  nameShape,
+  surnameFor,
+  guessGender,
 };

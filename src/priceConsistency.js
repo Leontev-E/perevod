@@ -21,7 +21,30 @@ const CURRENT_KEYS = /^(?:price|productPrice|product_price|newPrice|new_price|pr
 const OLD_KEYS = /^(?:oldPrice|old_price|priceOld|price_old|originalPrice|original_price|regularPrice|regular_price|beforePrice|before_price)$/i;
 const CURRENCY_KEYS = /^(?:currency|currencyCode|currency_code|priceCurrency|price_currency)$/i;
 const KEY_RE = /(?<![\w])['"]?([A-Za-z][A-Za-z0-9_-]*)['"]?\s*[:=]\s*(?:(['"])([\s\S]*?)\2|((?!\s*[{[])\s*[^,;\n\r}]+))/g;
-const NUMBER_RE = /(?<![\w])[-+]?\d+(?:[.,]\d+)?(?![\w]|\s*%)/g;
+// A price as a page writes it: plain ("880000") or grouped by thousands with a
+// space, no-break space, narrow no-break space, dot, comma or apostrophe
+// ("880 000", "1.299", "1'299"), with an optional 1-2 digit decimal part.
+// Grouped thousands used to read as TWO numbers, and "880 000 сўм" came out
+// as "880000 000 сўм" — a broken price on every space-grouped GEO.
+const NUMBER_RE = /(?<![\w])[-+]?(?:\d{1,3}(?:[ \u00A0\u2009\u202F.,'’\uE000-\uE006]\d{3})+|\d+)(?:[.,]\d{1,2})?(?![\w]|\s*%)/gu;
+
+// Landings often write the thousands gap as an HTML entity ("13&nbsp;000").
+// While a slot is processed each entity stands in as one private-use
+// character, so the amount reads as one number, and goes back unchanged.
+const ENTITY_SEPARATORS = [
+  ['&nbsp;', '\uE000'], ['&#160;', '\uE001'], ['&#xa0;', '\uE002'], ['&thinsp;', '\uE003'],
+  ['&#8201;', '\uE004'], ['&#8239;', '\uE005'], ['&#x202f;', '\uE006'],
+];
+function hideEntitySeparators(text) {
+  let out = String(text);
+  for (const [entity, ch] of ENTITY_SEPARATORS) out = out.replace(new RegExp(entity, 'gi'), ch);
+  return out;
+}
+function showEntitySeparators(text) {
+  let out = String(text);
+  for (const [entity, ch] of ENTITY_SEPARATORS) out = out.split(ch).join(entity);
+  return out;
+}
 // `$` only counts as a currency when it is NOT the start of an identifier, so a
 // PHP/JS variable (`$price`, `$total`) is never mistaken for a dollar amount.
 const CURRENCY_RE = /(?:\$(?![A-Za-z_])|[€£¥₽₹₴₸₺₼₾]|USD|EUR|GBP|RUB|UAH|KZT|TRY|AZN|GEL|PLN|RON|CZK|HUF|BGN|MDL|UZS|INR|zł|Kč|Ft|lei|лв|руб\.?|грн\.?|сум|тенге|лей|лир(?:ы)?|манат(?:а)?)/iu;
@@ -51,11 +74,29 @@ function maskCode(text) {
   };
 }
 
-function numberPattern(value) {
-  const raw = clean(value);
-  if (!raw) return null;
-  const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[.,]/g, '[.,]');
-  return new RegExp(`(?<![\\w])${escaped}(?![\\w]|\\s*%)`, 'u');
+// The numeric value of a written amount: "880 000" -> 880000,
+// "1.299,90" -> 1299.9, "12,50" -> 12.5. NaN when it is not a number.
+function numericValue(text) {
+  const s = hideEntitySeparators(text == null ? '' : text).replace(/[\s\u00A0\u2009\u202F'’\uE000-\uE006]/g, '');
+  const m = s.match(/^([-+]?[\d.,]*?)(?:[.,](\d{1,2}))?$/);
+  if (!m || !/\d/.test(m[1] + (m[2] || ''))) return NaN;
+  const whole = m[1].replace(/[.,]/g, '');
+  return Number((whole || '0') + (m[2] ? '.' + m[2] : ''));
+}
+
+// Write `amount` the way `sample` is written on the page: same thousands
+// separator, same decimal mark. "880 000" + 990000 -> "990 000".
+function formatLike(sample, amount) {
+  const raw = clean(amount);
+  const value = numericValue(raw);
+  if (!Number.isFinite(value)) return raw;
+  const group = (String(sample).match(/\d([ \u00A0\u2009\u202F.,'’\uE000-\uE006])\d{3}(?!\d)/) || [])[1] || '';
+  const decMatch = String(sample).match(/([.,])\d{1,2}$/);
+  const ownDec = (raw.match(/[.,](\d{1,2})$/) || [])[1] || '';
+  const decimalMark = decMatch && decMatch[1] !== group ? decMatch[1] : (group === ',' ? '.' : (group === '.' ? ',' : (raw.match(/([.,])\d{1,2}$/) || [])[1] || '.'));
+  const whole = String(Math.trunc(Math.abs(value)));
+  const grouped = group ? whole.replace(/\B(?=(\d{3})+(?!\d))/g, group) : whole;
+  return (value < 0 ? '-' : '') + grouped + (ownDec ? decimalMark + ownDec : '');
 }
 
 // value -> the same string with its first literal amount set to `target`.
@@ -63,17 +104,23 @@ function numberPattern(value) {
 function replaceAmount(value, target, currency, { allowCurrency = false } = {}) {
   const source = String(value);
   const amount = clean(target);
-  const expected = numberPattern(amount);
-  if (!amount || !expected) return { value: source, found: false, compliant: false, changed: false, dynamic: false };
+  const expected = numericValue(amount);
+  if (!amount || !Number.isFinite(expected)) return { value: source, found: false, compliant: false, changed: false, dynamic: false };
 
   const code = maskCode(source);
-  const body = code.masked;
+  const body = hideEntitySeparators(code.masked);
 
-  const alreadyCorrect = expected.test(body);
-  NUMBER_RE.lastIndex = 0;
-  const hasAmount = NUMBER_RE.test(body);
-  NUMBER_RE.lastIndex = 0;
+  const numbers = body.match(NUMBER_RE) || [];
+  const alreadyCorrect = numbers.some(n => numericValue(n) === expected);
+  const hasAmount = numbers.length > 0;
   if (!hasAmount) {
+    // A free offer (target 0) says so in words — "Бепул", "Gratis" — in its
+    // current-price slot. That is the right content, not an unresolved slot;
+    // flagging it sent every free-mode job to "review" (job sjXPbZh7IJgY).
+    const words = body.replace(/\u0001CODE\d+\u0002/g, ' ');
+    if (Number(amount.replace(',', '.')) === 0 && /\p{L}{2,}/u.test(words)) {
+      return { value: source, found: true, compliant: true, changed: false, dynamic: false };
+    }
     // No literal number of its own: either a runtime-filled slot (fine — the
     // code feeding it is updated elsewhere) or genuinely nothing to check.
     return { value: source, found: false, compliant: false, changed: false, dynamic: code.hasCode };
@@ -85,14 +132,31 @@ function replaceAmount(value, target, currency, { allowCurrency = false } = {}) 
     out = out.replace(NUMBER_RE, match => {
       if (!first) return match;
       first = false;
-      return amount;
+      return formatLike(match, amount);
     });
   }
   if (allowCurrency && currency && CURRENCY_RE.test(out)) {
     out = out.replace(new RegExp(CURRENCY_RE.source, 'giu'), currency);
   }
-  const restored = code.restore(out);
+  const restored = code.restore(showEntitySeparators(out));
   return { value: restored, found: true, compliant: alreadyCorrect, changed: restored !== source, dynamic: false };
+}
+
+// "Free" in the languages this tool writes. An OLD-price slot that reads
+// "free" is always wrong: the struck-through price is the value the reader
+// gets for nothing ("~~Бепул~~ Бепул" shipped on job 1UiXlhFuqWFp).
+const FREE_WORD_RE = /(?<!\p{L})(?:free|gratis|gratuit\p{L}*|kostenlos|umsonst|gratuito|gratuita|бесплатн\p{L}*|безкоштовн\p{L}*|безплатн\p{L}*|бепул|bepul|тегін|tegin|акысыз|бесплатан|besplatn\p{L}*|za darmo|darmow\p{L}*|zdarma|zadarmo|ingyen\p{L}*|ücretsiz|pulsuz|უფასო|անվճար|δωρεάν|nemokam\p{L}*|bezmaksas|tasuta|ilmaiseksi|ilmainen|gratuitement|miễn phí|percuma)(?!\p{L})/iu;
+
+// The old price written the way this market writes prices: the locale's
+// example ("123 000 сўм") with the amount put in, else "<amount> <code>".
+function formatOldPrice(amount, params) {
+  const raw = clean(amount);
+  if (!raw) return '';
+  const example = clean(params && params.currencyFormat);
+  const token = example && (example.match(NUMBER_RE) || [])[0];
+  if (token) return example.replace(token, formatLike(token, raw));
+  const code = clean(params && params.currency);
+  return code ? `${formatLike('1 000', raw)} ${code}` : formatLike('1 000', raw);
 }
 
 function kindForName(name) {
@@ -178,6 +242,14 @@ function replaceHtmlElements(content, params, report, depth = 0) {
     if (wrapsPriceElements(inner)) return rebuilt;           // container: children own the amounts
     const target = kind === 'current' ? current : old;
     if (!target) return rebuilt;
+    if (kind === 'old' && !/\d/.test(innerOut.replace(/<[^>]*>/g, '')) && FREE_WORD_RE.test(innerOut.replace(/<[^>]*>/g, ' '))) {
+      const restored = formatOldPrice(target, params);
+      if (restored) {
+        report.checked++;
+        report.changed++;
+        return `<${tag}${attrs}>${restored}</${tag}>`;
+      }
+    }
     const result = replaceAmount(innerOut, target, currency);
     noteSlot(report, kind, `${tag}:${signal}`.slice(0, 160), result);
     return result.changed ? `<${tag}${attrs}>${result.value}</${tag}>` : rebuilt;
@@ -252,4 +324,4 @@ function enforcePriceSignoff(signoff, report) {
   return out;
 }
 
-module.exports = { applyPriceConsistency, scanPriceResidues, verifyPriceFiles, enforcePriceSignoff, maskCode, wrapsPriceElements };
+module.exports = { applyPriceConsistency, scanPriceResidues, verifyPriceFiles, enforcePriceSignoff, maskCode, wrapsPriceElements, numericValue, formatLike, formatOldPrice };

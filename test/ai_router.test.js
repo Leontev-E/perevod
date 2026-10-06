@@ -46,12 +46,24 @@ test('a map returned as a JSON string is parsed into an object', () => {
   assert.equal(obj.note, 'plain');
 });
 
-test('with a closerouter key the Anthropic tier is served by /messages, with the system prompt as cacheable blocks', { concurrency: false }, async () => {
+// A /responses reply carrying one forced function call.
+function fnCall(name, args, extra = {}) {
+  return { status: 'completed', output: [{ type: 'function_call', name, arguments: JSON.stringify(args) }], ...extra };
+}
+// The same forced tool answer in the shape of the endpoint that was called:
+// the chain mixes OpenAI models (/responses) and Anthropic ones (/messages).
+function toolReply(url, name, args) {
+  return /\/messages$/.test(url)
+    ? reply(200, { content: [{ type: 'tool_use', name, input: args }], stop_reason: 'tool_use' })
+    : reply(200, fnCall(name, args));
+}
+
+test('an OpenAI model on a role is called on its native /responses: system as instructions, forced function tool, role effort', { concurrency: false }, async () => {
   const previousFetch = global.fetch;
   let seen = null;
   global.fetch = async (url, options) => {
     seen = { url, body: JSON.parse(options.body) };
-    return reply(200, { content: [{ type: 'tool_use', name: 'emit', input: { ok: true } }], stop_reason: 'tool_use' });
+    return reply(200, fnCall('emit', { ok: true }));
   };
   try {
     await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
@@ -60,10 +72,140 @@ test('with a closerouter key the Anthropic tier is served by /messages, with the
       const r = await ai.claudeToolJson({ system: ai.systemBlocks('stable part', 'dynamic part'), messages: [{ role: 'user', content: 'hi' }], model: 'strong', schema: { type: 'object' } });
       assert.equal(r.provider, 'closerouter');
       assert.deepEqual(r.obj, { ok: true });
-      assert.match(seen.url, /closerouter\.dev\/v1\/messages$/);
+      assert.equal(r.stopReason, 'tool_use');
+      assert.match(seen.url, /closerouter\.dev\/v1\/responses$/);
       assert.equal(seen.body.model, cfg.closerouter.models.strong);
+      // GPT-6 Astra on the /messages shim dropped all three of these (2026-09-23).
+      assert.equal(seen.body.instructions, 'stable part\n\ndynamic part');
+      assert.deepEqual(seen.body.tool_choice, { type: 'function', name: 'emit' });
+      assert.equal(seen.body.tools[0].type, 'function');
+      assert.deepEqual(seen.body.input, [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }]);
+      assert.equal(seen.body.reasoning.effort, cfg.closerouter.efforts.strong);
+    });
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('an Anthropic model is still served by /messages, with the system prompt as cacheable blocks', { concurrency: false }, async () => {
+  const previousFetch = global.fetch;
+  let seen = null;
+  global.fetch = async (url, options) => {
+    seen = { url, body: JSON.parse(options.body) };
+    return reply(200, { content: [{ type: 'tool_use', name: 'emit', input: { ok: true } }], stop_reason: 'tool_use' });
+  };
+  try {
+    await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
+      const r = await ai.claudeToolJson({ system: ai.systemBlocks('stable part', 'dynamic part'), messages: [{ role: 'user', content: 'hi' }], model: 'anthropic/claude-fable-5', schema: { type: 'object' } });
+      assert.deepEqual(r.obj, { ok: true });
+      assert.match(seen.url, /closerouter\.dev\/v1\/messages$/);
+      assert.equal(seen.body.model, 'anthropic/claude-fable-5');
       assert.equal(seen.body.system[0].cache_control.type, 'ephemeral');
       assert.equal(seen.body.system[1].text, 'dynamic part');
+    });
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('an image block reaches an OpenAI vision model as input_image', { concurrency: false }, async () => {
+  const previousFetch = global.fetch;
+  let seen = null;
+  global.fetch = async (url, options) => {
+    seen = { url, body: JSON.parse(options.body) };
+    return reply(200, fnCall('image_analysis', { category: 'leave' }));
+  };
+  try {
+    await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
+      const r = await ai.visionJson({ instructions: 'classify', prompt: 'what is it', imageBase64: 'QUJD', mime: 'image/jpeg' });
+      assert.deepEqual(r.obj, { category: 'leave' });
+      assert.match(seen.url, /\/responses$/);
+      assert.equal(seen.body.model, cfg.closerouter.models.vision);
+      assert.deepEqual(seen.body.input[0].content, [
+        { type: 'input_text', text: 'what is it' },
+        { type: 'input_image', image_url: 'data:image/jpeg;base64,QUJD' },
+      ]);
+    });
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('a model down at its vendor hands the same request to the backup at once, without tripping the gateway breaker', { concurrency: false }, async () => {
+  const previousFetch = global.fetch;
+  const models = [];
+  global.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    models.push(body.model);
+    if (body.model === cfg.closerouter.models.text) {
+      return reply(502, { error: { code: 'model_unavailable', message: 'The model is temporarily unavailable. Retry shortly.' } });
+    }
+    return toolReply(url, 'emit', { ok: body.model });
+  };
+  try {
+    await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
+      const r = await ai.claudeToolJson({ system: 's', messages: [{ role: 'user', content: 'hi' }], model: 'text', schema: { type: 'object' } });
+      assert.deepEqual(r.obj, { ok: cfg.closerouter.models.backups[0] });
+      // No retries against the dead model: one attempt, then the backup.
+      assert.deepEqual(models, [cfg.closerouter.models.text, cfg.closerouter.models.backups[0]]);
+      assert.equal(closerouter.likelyDown(), false);
+    });
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('a forced tool call answered with prose goes to the next model; out of credits stops the chain', { concurrency: false }, async () => {
+  const previousFetch = global.fetch;
+  const models = [];
+  global.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    models.push(body.model);
+    if (body.model === cfg.closerouter.models.text) {
+      return reply(200, { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'What should I do with these fragments?' }] }] });
+    }
+    return toolReply(url, 'emit', { ok: true });
+  };
+  try {
+    await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
+      const r = await ai.claudeToolJson({ system: 's', messages: [{ role: 'user', content: 'hi' }], model: 'text', schema: { type: 'object' } });
+      assert.deepEqual(r.obj, { ok: true });
+      assert.deepEqual(models, [cfg.closerouter.models.text, cfg.closerouter.models.backups[0]]);
+    });
+    models.length = 0;
+    global.fetch = async (url, options) => {
+      models.push(JSON.parse(options.body).model);
+      return reply(402, { error: { message: 'insufficient credits' } });
+    };
+    await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
+      await assert.rejects(() => ai.claudeToolJson({ system: 's', messages: [{ role: 'user', content: 'hi' }], model: 'text', schema: { type: 'object' } }), e => e.credits === true);
+      assert.deepEqual(models, [cfg.closerouter.models.text]);
+    });
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test('a tool call cut at the output cap reads as max_tokens, and effort never drops below the floor', { concurrency: false }, async () => {
+  const previousFetch = global.fetch;
+  const bodies = [];
+  global.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    bodies.push(body);
+    if (body.instructions === 'cut') {
+      return reply(200, { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [{ type: 'function_call', name: 'emit', arguments: '{"translations":{"a":"b' }] });
+    }
+    return reply(200, fnCall('emit', { ok: true }));
+  };
+  try {
+    await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
+      const r = await ai.claudeToolJson({ system: 'cut', messages: [{ role: 'user', content: 'hi' }], model: 'text', schema: { type: 'object' }, maxTokens: 1000 });
+      assert.equal(r.stopReason, 'max_tokens');
+      assert.equal(r.obj, null);
+      assert.ok(bodies[0].max_output_tokens > 1000, 'reasoning gets headroom on top of the answer budget');
+      bodies.length = 0;
+      await ai.gptToolJson({ instructions: 'ok', input: 'hi', schema: { type: 'object' }, effort: 'low' });
+      assert.equal(bodies[0].reasoning.effort, cfg.closerouter.minEffort);
     });
   } finally {
     global.fetch = previousFetch;
@@ -76,8 +218,8 @@ test('orchestrateJson answers through a forced tool call on closerouter and neve
   global.fetch = async (url, options) => {
     const body = JSON.parse(options.body);
     calls.push(url.replace(/^.*\/v1/, ''));
-    if (url.endsWith('/messages')) {
-      return reply(200, { content: [{ type: 'tool_use', name: 'result', input: { names: ['Osteo9'] } }], stop_reason: 'tool_use' });
+    if (url.endsWith('/responses') && body.model === cfg.closerouter.models.orchestrator) {
+      return reply(200, fnCall('result', { names: ['Osteo9'] }));
     }
     return reply(500, { error: { message: 'unexpected ' + body.model } });
   };
@@ -85,8 +227,8 @@ test('orchestrateJson answers through a forced tool call on closerouter and neve
     await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
       const r = await ai.orchestrateJson({ instructions: 'extract', input: 'text', effort: 'low' });
       assert.deepEqual(r.obj, { names: ['Osteo9'] });
-      assert.match(r.via, /^closerouter:/);
-      assert.deepEqual(calls, ['/messages']);
+      assert.equal(r.via, 'closerouter:' + cfg.closerouter.models.orchestrator);
+      assert.deepEqual(calls, ['/responses']);
     });
   } finally {
     global.fetch = previousFetch;
@@ -124,7 +266,7 @@ test('budget preflight follows the text provider; the image preflight never bloc
     await withProviders({ closerouterKeys: ['closerouter_x'], kieKeys: ['kie_x'] }, async () => {
       const text = await ai.checkBudget();
       assert.equal(text.ok, true);
-      assert.equal(text.balance, 4);
+      assert.equal(text.balance, 5);
       const images = await ai.checkImageBudget();
       assert.equal(images.ok, false);
       assert.equal(images.balance, -3);
@@ -151,5 +293,27 @@ test('closerouter keys are stored separately from kie keys', () => {
     assert.equal(settings.hasTextProvider(), true);
   } finally {
     settings.setCloserouterKeys(prev);
+  }
+});
+
+test('a call that times out goes to the backup model instead of being retried on the same one', { concurrency: false }, async () => {
+  const previousFetch = global.fetch;
+  const models = [];
+  global.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    models.push(body.model);
+    if (body.model === cfg.closerouter.models.text) {
+      const e = new Error('This operation was aborted'); e.name = 'AbortError'; throw e;
+    }
+    return toolReply(url, 'emit', { ok: body.model });
+  };
+  try {
+    await withProviders({ closerouterKeys: ['closerouter_x'] }, async () => {
+      const r = await ai.claudeToolJson({ system: 's', messages: [{ role: 'user', content: 'hi' }], model: 'text', schema: { type: 'object' } });
+      assert.deepEqual(r.obj, { ok: cfg.closerouter.models.backups[0] });
+      assert.deepEqual(models, [cfg.closerouter.models.text, cfg.closerouter.models.backups[0]]);
+    });
+  } finally {
+    global.fetch = previousFetch;
   }
 });

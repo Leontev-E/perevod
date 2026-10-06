@@ -490,3 +490,31 @@ test('auditor rejects schema-shaped JSON returned as plain text instead of a for
     else delete require.cache[agentPath];
   }
 });
+
+test('the auditor sees the buyer order and is told that cutting to it is not a loss', () => {
+  const { auditOrderBlock } = require('../src/agents/shortenAgent');
+  const block = auditOrderBlock({ budget: { sourceWords: 2973, target: 1784, lower: 1694, upper: 1874, candidateWords: 1698 } });
+  assert.match(block, /2973 words/);
+  assert.match(block, /1694–1874/);
+  assert.match(block, /Never ask to restore length/);
+  assert.equal(auditOrderBlock({}), '');
+});
+
+test('a plan with repairable section slips is still a usable plan', () => {
+  const semantic = { narrativeSequence: [], mustPreserveFacts: [], claims: [], qualifications: [], objections: [], proof: [], requiredPhrases: [], repetitionUnitIds: [] };
+  const plan = prompts.normalizePlan({
+    corePromise: 'Promise', readerAction: 'Order', minimumSafeWords: 100, ...semantic,
+    sectionPlans: [{ sectionId: 'index.html::1', role: 'proof', priority: 'high', minimumWords: 50, requiredUnitIds: ['s-hallucinated'], omitCandidates: [] }],
+  }, units);
+  assert.equal(plan.complete, true);
+  assert.ok(plan.warnings.length > 0);
+  assert.deepEqual(plan.plan.sectionPlans[0].requiredUnitIds, []);
+});
+
+test('the writer keeps the claim of every statistic and the title of an expert', () => {
+  const prompts = require('../src/agents/shortenAgent');
+  const prompt = prompts.buildRewritePrompt([{ gid: 's1', id: 's1', text: 'Normalizálódott az önkéntesek 98%-ánál.', words: 4 }], { targetWords: 3 });
+  assert.match(prompt, /NUMBERS KEEP THEIR CLAIM/);
+  assert.match(prompt, /never becomes "inflammation fell by 92%"/);
+  assert.match(prompt, /keeps the title and specialty/);
+});

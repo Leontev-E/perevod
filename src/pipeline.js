@@ -20,6 +20,8 @@ const textAgent = require('./agents/textAgent');
 const controller = require('./agents/controller');
 const imageAgent = require('./agents/imageAgent');
 const { shouldSynthesizeFormPackage } = require('./imageFormPolicy');
+const formLexicon = require('./formLexicon');
+const { fitIntoSlot } = require('./knockout');
 const lessons = require('./lessons');
 const { injectFormKit } = require('./formkits/inject');
 const { enforceGeoConsistency, verifyGeoConsistency, enforceGeoSignoff, applyReplacements } = require('./geoConsistency');
@@ -203,6 +205,45 @@ async function runJob(job) {
     if (brief.notes) log(id, 'progress', `Заметки к переводу: ${brief.notes}`);
     job.brief = brief;
 
+    // ---- 3.9 images, in parallel with the text ----
+    // Images need only the plan (brand, form factor, vertical, pricing mode),
+    // never the translated copy, and they write only image files. Running them
+    // alongside the text hid 4.5 minutes of a 13-minute job (axjztFRBDC91).
+    // Only touch images actually referenced by the site (html/php/js/json/css),
+    // so we don't spend credits on orphan export artifacts (e.g. _preview.png).
+    let imagesToDo = imageFiles;
+    if (imageFiles.length) {
+      const refBlob = buildReferenceBlob(all);
+      const referenced = imageFiles.filter(f => isReferenced(f.relpath, refBlob));
+      if (referenced.length) {
+        if (referenced.length < imageFiles.length) log(id, 'progress', `Картинок по ссылкам: ${referenced.length}/${imageFiles.length} (orphan-файлы пропущены)`);
+        imagesToDo = referenced;
+      }
+    }
+    // Detect images that sit INSIDE a review/testimonial/comments block (by
+    // scanning the source HTML for <img> within .comments__item / .review /
+    // .otzyv etc.). Such photos must NEVER be flat-replaced with the offer pack
+    // — they are user-generated review photos and must stay alive (brand-edit
+    // in place). Filename heuristics miss numeric names like 108.jpg.
+    const reviewImages = collectReviewImages(all, siteRoot);
+    if (offerPhotos.length) log(id, 'progress', `Загружено фото оффера: ${offerPhotos.length} — продуктовые изображения будут заменены`);
+    let imagesPromise;
+    if (job.params.translateImages !== false && imagesToDo.length) {
+      log(id, 'progress', `Картинки (${imagesToDo.length}) обрабатываются параллельно с текстом…`);
+      imagesPromise = processImages(id, imagesToDo, siteRoot, backupDir, job.params, brief, report, offerPhotos, reviewImages)
+        .catch((error) => {
+          log(id, 'warn', `Картинки: ${error.message}`);
+          return { unverified: job.params.offerForm ? imagesToDo.map(image => ({ relpath: image.relpath, reason: 'image stage failed' })) : [] };
+        });
+    } else {
+      log(id, 'progress', 'Картинки пропущены (отключено).');
+      imagesPromise = Promise.resolve({
+        unverified: job.params.offerForm && imagesToDo.length
+          ? imagesToDo.map(image => ({ relpath: image.relpath, reason: 'image translation disabled' }))
+          : [],
+      });
+    }
+
     // ---- 4. translate all text ----
     // Quality mode. On closerouter the main tier is already the best
     // translator available for this content, so the mode adds an independent
@@ -216,7 +257,7 @@ async function runJob(job) {
         job.params.qualityGptModel = cfg.kie.gptQualityModel;
         job.params.qualityEffort = cfg.kie.gptQualityEffort;
       }
-      log(id, 'progress', 'Режим качества: двойная вычитка (второй редактор на сильной модели)');
+      log(id, 'progress', 'Режим качества: вычитка носителем на сильной модели (максимальная глубина)');
     }
     log(id, 'step', 'Переводим и локализуем тексты под ГЕО…');
     const { translations, missing, halted } = await textAgent.translateUnits(allUnits, job.params, brief, (ev) => log(id, ev.type, ev.msg));
@@ -414,7 +455,7 @@ async function runJob(job) {
 
     // Independent raw-file GEO scan after every downstream text/JS/polish pass.
     // Protected API/error/success files stay excluded exactly as in the pipeline.
-    const finalRawText = collectRawTextFiles(siteRoot);
+    const finalRawText = collectVisibleText(siteRoot);
     report.geoPostflight = verifyGeoConsistency(finalRawText, brief);
     report.geoPostflight.artifactUnavailable = !!brief.geoArtifactUnavailable;
     if (report.consistency) report.consistency.geoPostflightResidue = report.geoPostflight.residue;
@@ -431,38 +472,8 @@ async function runJob(job) {
       log(id, 'progress', `Цены: проверено явных ценовых полей: ${report.priceConsistency.checked}, все значения согласованы.`);
     }
 
-    // ---- 6. images (Claude vision -> GPT Image 2 -> resize guard) ----
-    // Only touch images actually referenced by the site (html/php/js/json/css),
-    // so we don't spend credits on orphan export artifacts (e.g. _preview.png).
-    let imagesToDo = imageFiles;
-    if (imageFiles.length) {
-      const refBlob = buildReferenceBlob(all);
-      const referenced = imageFiles.filter(f => isReferenced(f.relpath, refBlob));
-      if (referenced.length) {
-        if (referenced.length < imageFiles.length) log(id, 'progress', `Картинок по ссылкам: ${referenced.length}/${imageFiles.length} (orphan-файлы пропущены)`);
-        imagesToDo = referenced;
-      }
-    }
-    // Detect images that sit INSIDE a review/testimonial/comments block (by
-    // scanning the source HTML for <img> within .comments__item / .review /
-    // .otzyv etc.). Such photos must NEVER be flat-replaced with the offer pack
-    // — they are user-generated review photos and must stay alive (brand-edit
-    // in place). Filename heuristics miss numeric names like 108.jpg.
-    const reviewImages = collectReviewImages(all, siteRoot);
-    if (offerPhotos.length) log(id, 'progress', `Загружено фото оффера: ${offerPhotos.length} — продуктовые изображения будут заменены`);
-    let imageQa = { unverified: [] };
-    if (job.params.translateImages !== false && imagesToDo.length) {
-      log(id, 'step', 'Переводим и подгоняем картинки…');
-      imageQa = await processImages(id, imagesToDo, siteRoot, backupDir, job.params, brief, report, offerPhotos, reviewImages);
-    } else {
-      log(id, 'progress', 'Картинки пропущены (отключено).');
-      if (job.params.offerForm && imagesToDo.length) {
-        imageQa.unverified = imagesToDo.map(image => ({
-          relpath: image.relpath,
-          reason: 'image translation disabled',
-        }));
-      }
-    }
+    // ---- 6. images: started in parallel with the text (see step 3.9) ----
+    const imageQa = await imagesPromise;
     if (job.params.offerForm && report.formFactor && report.formFactor.enabled && imageQa.unverified.length) {
       report.formFactor.imageUnverified = imageQa.unverified.length;
       report.formFactor.imageUnverifiedItems = imageQa.unverified.slice(0, 100);
@@ -553,6 +564,7 @@ async function runJob(job) {
     signoff = enforceGeoSignoff(signoff, report.geoPostflight);
     signoff = enforceDateSignoff(signoff, report.dateLocalization);
     signoff = enforcePriceSignoff(signoff, report.priceConsistency);
+    signoff = imageAgent.enforceImageSignoff(signoff, report.imageQa);
 
     report.totals = {
       textFiles: perFile.length,
@@ -630,6 +642,22 @@ function collectRawTextFiles(siteRoot) {
     try { rawFiles[file.relpath] = files.readTextFile(file.abspath).text; } catch { /* reported elsewhere */ }
   }
   return rawFiles;
+}
+
+// What a visitor can actually read: the text the extractor sees (page copy,
+// attributes, display strings in scripts). The raw-byte GEO scan flagged "HU"
+// inside a tracking id ('SL_HU_61') and "USA" in a JS comment on job
+// 1UiXlhFuqWFp and held the archive for review over text nobody sees. A file
+// the extractor cannot read is scanned raw, so nothing escapes the check.
+function collectVisibleText(siteRoot) {
+  const out = {};
+  for (const [relpath, text] of Object.entries(collectRawTextFiles(siteRoot))) {
+    let proc = null;
+    try { proc = makeFileProcessor(relpath, text); } catch { proc = null; }
+    if (proc) out[relpath] = (proc.units || []).map(u => String(u.text || '')).join('\n');
+    else if (/\.(html?|php|phtml)$/i.test(relpath)) out[relpath] = text;
+  }
+  return out;
 }
 
 async function finalFormFactorPass(id, perFile, params, brief, backupDir, previousReport, siteRoot) {
@@ -728,7 +756,11 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
   // what does not read natively. Applied only if the structure still holds.
   // Quality mode adds an independent second review on the strong tier.
   if (changes.length && cfg.editorPass) {
-    const passes = params.qualityMode ? [{ strong: false }, { strong: true }] : [{ strong: false }];
+    // One review. Quality mode runs it on the strong tier (maximum reasoning)
+    // instead of adding a second, sequential pass: on GPT-6 Astra the main
+    // translation is already the strong model, and the two passes in a row
+    // held a job for 20 minutes (1UiXlhFuqWFp, 2026-09-23).
+    const passes = [{ strong: !!params.qualityMode }];
     let total = 0;
     let skipped = false;
     for (const pass of passes) {
@@ -749,8 +781,27 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
         else { skipped = true; log(id, 'warn', `Редактор ${pf.relpath}${pass.strong ? ' (второй)' : ''} сломал бы структуру — правки пропущены`); }
       } catch (e) { log(id, 'warn', `Редактор ${pf.relpath}: ${e.message}`); }
     }
-    if (total) { rec.controllerVerdict = `polished ${total}`; log(id, 'file', `✎ ${pf.relpath}: редактор улучшил ${total} фрагм.${params.qualityMode ? ' (две вычитки)' : ''}`); }
+    if (total) { rec.controllerVerdict = `polished ${total}`; log(id, 'file', `✎ ${pf.relpath}: редактор улучшил ${total} фрагм.${params.qualityMode ? ' (сильная вычитка)' : ''}`); }
     else rec.controllerVerdict = skipped ? 'polish-skipped-structure' : 'ok';
+  }
+
+  // The editor pass runs after the consistency step, so the brand guard runs
+  // again on its output ("Neyrogrинни" came back from the review on job
+  // fBHy-EXZTWaw after the consistency step had fixed it).
+  if (changes.length && params.offerName) {
+    const cyrillic = pageIsCyrillic(params);
+    let touched = 0;
+    for (const key of Object.keys(map)) {
+      if (typeof map[key] !== 'string') continue;
+      let value = repairBrandSpelling(map[key], params.offerName);
+      if (cyrillic) value = cyrillicBrandSuffix(value, params.offerName);
+      if (value !== map[key]) { map[key] = value; touched++; }
+    }
+    if (touched) {
+      const reApplied = pf.processor.apply(map);
+      const ok = (pf.type !== 'html' && pf.type !== 'php') || compareStructure(pf.originalText, reApplied.content, pf.type).ok;
+      if (ok) applied = reApplied;
+    }
   }
 
   // Apply the buyer's discount to promo values the text pipeline can't see.
@@ -833,7 +884,10 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
   // Deterministic price pass runs after translation, promo, date and GEO edits.
   // It only touches explicit price slots and leaves ambiguous numbers for review.
   {
-    const prices = applyPriceConsistency(applied.content, params);
+    const prices = applyPriceConsistency(applied.content, {
+      ...params,
+      currencyFormat: brief && brief.localeRules && brief.localeRules.currencyFormat,
+    });
     // A file whose only finding is a `currency: 'руб.'` key has checked === 0;
     // the old guard skipped writing it, and the final verify then reported that
     // same key as unresolved on every job (measured 2026-09-08).
@@ -903,6 +957,8 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
   const limit = pLimit(cfg.imageConcurrency);
   let edited = 0, analyzed = 0, skipped = 0, replaced = 0, left = 0;
   const unverified = new Map();
+  const qaFailed = [];
+  const qaUnchecked = [];
   const hasOfferPhoto = offerPhotos && offerPhotos.length > 0;
   const groupList = [...groups.values()];
   const markUnverified = (relpath, reason) => {
@@ -961,7 +1017,13 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     }
 
     const rec = { relpath: primary.relpath, changed: false, reason: analysis.note || '', category: analysis.category };
+    if (analysis.subject) rec.subject = analysis.subject;
     const hasWords = (analysis.textItems || []).some(t => /\p{L}{2,}/u.test(String(t)));
+    // An "adapt" job keeps the page's language: a picture's words are
+    // re-rendered only when they name the old offer (its brand after a rename,
+    // its form, its topic), never just because there are words on it.
+    const adaptReason = imageAgent.isAdapting(params) ? adaptWordsReason(analysis, params, brief) : '';
+    const wordsToEdit = imageAgent.isAdapting(params) ? !!adaptReason : (hasWords || analysis.brandOnImage);
     // Review/testimonial images stay "alive" — always edit in place, never flat-replace.
     // Detect by BOTH filename heuristic AND DOM context (image sits inside a
     // .comments__item / .review / .otzyv block) — the DOM check catches numeric
@@ -971,7 +1033,10 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     const isReviewImg = /otz|otziv|otzyv|review|testimon|feedback|foto|photo\d/i.test(primary.relpath)
       || reviewSet.has(relPosix)
       || reviewSet.has(path.basename(relPosix));
-    const needsComposite = hasOfferPhoto && (analysis.category === 'lifestyle' || isReviewImg);
+    // A review photo of someone who is not holding the product gets no product:
+    // the composite put a bottle into an empty hand on job axjztFRBDC91.
+    const needsComposite = hasOfferPhoto && analysis.productVisible !== false
+      && (analysis.category === 'lifestyle' || isReviewImg);
     // A picture of the OLD condition (a knee diagram, someone clutching their
     // back) contradicts the whole page after a vertical change, and the
     // classifier used to file it under "leave" — so it shipped untouched.
@@ -999,7 +1064,11 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
     // offer photo when provided — the only case where flat replacement is right.
     if (analysis.category === 'product_hero' && hasOfferPhoto && !isReviewImg) {
       try {
-        const outBuf = await imageAgent.fitReplace(offerPhotos[0], dims, dims.format || primary.ext.replace('.', ''));
+        const fmt = dims.format || primary.ext.replace('.', '');
+        // A cutout slot gets the pack without its studio background, where
+        // the old one stood; anything else gets the whole photo fitted in.
+        const outBuf = (await fitIntoSlot(offerPhotos[0], buf, dims, fmt).catch(() => null))
+          || await imageAgent.fitReplace(offerPhotos[0], dims, fmt);
         await writeGroup(grp, primary, outBuf, dims);
         rec.changed = true; rec.kind = 'product-replaced';
         rec.preview = `/preview/${id}/${primary.relpath}`;
@@ -1028,11 +1097,30 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
       return;
     }
 
+    // A real photo of people whose only words are a news/media label
+    // ("HÍRADÓ"): an image model regenerates the whole frame to change one
+    // word, and on job 1UiXlhFuqWFp every such edit changed the faces and
+    // failed its check twice. A foreign label is the lesser evil — the photo
+    // stays as it is and no credits are spent on it.
+    const sameWord = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+    const mediaLabels = analysis.mediaLabels || [];
+    const labelOnlyPhoto = mediaLabels.length > 0
+      && !analysis.brandOnImage
+      && (analysis.category === 'leave' || analysis.category === 'lifestyle')
+      && !needsComposite && !redrawForTopic && !synthesizeFormPackage
+      && (analysis.textItems || []).every(t => !/\p{L}{2,}/u.test(String(t)) || mediaLabels.some(l => sameWord(l, t)));
+    if (labelOnlyPhoto) {
+      left++; rec.kind = 'left-media-label-photo';
+      log(id, 'image', `↩ ${primary.relpath}: на фото только плашка СМИ (${mediaLabels.join(', ')}) — оставлено как есть, чтобы не менять лица`);
+      report.images.push(rec);
+      return;
+    }
+
     // Everything with words or a brand name (lifestyle/review photos, banners,
     // product shots without an offer photo, labelled diagrams): EDIT in place so
     // the real photo stays alive — never flat-replace. Badges/decor/logos/person-
     // only (no words, no brand) are left untouched.
-    if (!(hasWords || analysis.brandOnImage || synthesizeFormPackage || redrawForTopic)) {
+    if (!(wordsToEdit || synthesizeFormPackage || redrawForTopic)) {
       left++; rec.kind = 'left'; report.images.push(rec); return;
     }
 
@@ -1066,18 +1154,46 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
           ? `перерисовываем под новую вертикаль (${analysis.subject || 'старая тема на картинке'})`
           : (synthesizeFormPackage
             ? 'перестраиваем физическую упаковку под новый форм-фактор'
-            : (analysis.brandOnImage ? 'текст+бренд' : 'перевод текста')));
+            : (adaptReason ? ADAPT_REASON_LABEL[adaptReason] : (analysis.brandOnImage ? 'текст+бренд' : 'перевод текста'))));
       log(id, 'image', `Картинка ${primary.relpath} (${analysis.category}): ${what}…`);
-      const res = await imageAgent.editImage(
-        buf,
-        path.basename(primary.relpath),
-        mime,
-        analysis,
-        params,
-        brief,
-        { offerRefUrl, isReviewImg, synthesizeFormPackage, redrawForTopic },
-      );
+      const editOpts = { offerRefUrl, isReviewImg, synthesizeFormPackage, redrawForTopic };
+      const mode = willComposite ? 'composite' : (redrawForTopic ? 'topic' : (synthesizeFormPackage ? 'form-package' : 'text'));
+      let res = await imageAgent.editImage(buf, path.basename(primary.relpath), mime, analysis, params, brief, editOpts);
       report.credits += res.credits || 0;
+      // Quality control: the edit is compared with the original. One redo with
+      // the inspector's notes; if that fails too, the ORIGINAL ships and the job
+      // asks for a human look rather than shipping a changed face or a news
+      // label overwritten with the product name.
+      if (!res.unchanged) {
+        let check = await imageAgent.verifyEdit(buf, res.buffer, analysis, params, brief, mode);
+        if (check.checked && !check.ok) {
+          log(id, 'warn', `Проверка ${primary.relpath}: ${check.issues.join('; ')} — переделываем`);
+          const redo = await imageAgent.editImage(buf, path.basename(primary.relpath), mime, analysis, params, brief, { ...editOpts, fixNotes: check.issues });
+          report.credits += redo.credits || 0;
+          if (!redo.unchanged) {
+            const check2 = await imageAgent.verifyEdit(buf, redo.buffer, analysis, params, brief, mode);
+            if (check2.ok || !check2.checked) { res = redo; }
+            check = check2;
+          }
+        }
+        rec.qa = { checked: check.checked, ok: check.ok, issues: check.issues };
+        if (check.checked && !check.ok) {
+          left++; rec.kind = 'left-qa-failed'; rec.reason = check.issues.join('; ');
+          qaFailed.push({ relpath: primary.relpath, issues: check.issues });
+          markUnverified(primary.relpath, 'edited image failed quality control; original kept');
+          log(id, 'warn', `↩ ${primary.relpath}: правка не прошла проверку дважды — оставлен оригинал (${check.issues.join('; ')})`);
+          report.images.push(rec);
+          return;
+        }
+        if (!check.checked) qaUnchecked.push({ relpath: primary.relpath });
+      }
+      if (res.unchanged && res.reason === 'aspect-mismatch') {
+        left++; rec.kind = 'left-aspect-mismatch'; rec.reason = res.via;
+        markUnverified(primary.relpath, 'edited image came back in another shape; original kept');
+        log(id, 'image', `↩ ${primary.relpath}: модель вернула картинку другой пропорции — оставлен оригинал`);
+        report.images.push(rec);
+        return;
+      }
       if (res.unchanged) {
         // Composite could not be produced — the review/lifestyle photo was LEFT as
         // is (NEVER relabeled to the old product with the new name — that was the bug).
@@ -1104,7 +1220,29 @@ async function processImages(id, imageFiles, siteRoot, backupDir, params, brief,
   })));
 
   log(id, 'progress', `Картинки: проанализировано ${analyzed}, отредактировано ${edited}, продукт заменён на фото оффера ${replaced}, оставлено без изменений ${left}, пропущено ${skipped}. Кредиты kie.ai: ~${report.credits.toFixed(1)}`);
-  return { unverified: [...unverified.values()] };
+  report.imageQa = { failed: qaFailed, unchecked: qaUnchecked };
+  return { unverified: [...unverified.values()], counts: { total: groupList.length, analyzed, edited, replaced, left, skipped } };
+}
+
+// Which words on a picture belong to the OLD offer in an "adapt" job: its
+// name (only when a new one was asked for), its form (only when a new form
+// was asked for), its topic (only after a change of vertical). '' = none, the
+// picture keeps its lettering.
+const ADAPT_REASON_LABEL = {
+  brand: 'меняем название оффера на картинке',
+  form: 'меняем форму выпуска в надписях',
+  topic: 'переписываем надписи под новую тему',
+};
+function adaptWordsReason(analysis, params, brief) {
+  const text = ((analysis && analysis.textItems) || []).map(String).join(' \n ');
+  if (analysis && analysis.brandOnImage && imageAgent.offerRenamed(params, brief)) return 'brand';
+  // Any form other than the requested one, creams and gels included (the
+  // narrower CSS-safe signal list leaves them out; a picture has no CSS).
+  const form = String(params.offerForm || '').trim();
+  if (form && formLexicon.foreignFormFamilies(text, formLexicon.familyOf(form)).length) return 'form';
+  const vertical = brief && brief.vertical;
+  if (vertical && text.trim() && scanVerticalResidue([text], vertical.oldTerms, { allow: vertical.newTerms }).residue) return 'topic';
+  return '';
 }
 
 const REF_SCAN_EXT = new Set(['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json', '.css']);
@@ -1195,6 +1333,67 @@ function replaceBrands(text, names, offerName) {
 // term that survived VERBATIM into the translation becomes the ONE canonical
 // target. Unicode word-boundary matched, longest source first. Mutates
 // `translations` in place. Returns { hits }.
+// "Neyrogr" + "инни": the translator glued a case ending on and rewrote the
+// last letters of the brand in Cyrillic (job 1UiXlhFuqWFp). The brand is put
+// back letter for letter; the ending stays ("Neyrogrinни").
+const TRANSLIT = {
+  a: 'аә', b: 'б', c: 'кцс', d: 'д', e: 'еэё', f: 'ф', g: 'гғ', h: 'хҳ', i: 'иіый', j: 'жй', k: 'кқ', l: 'л',
+  m: 'м', n: 'нң', o: 'оўө', p: 'п', q: 'қк', r: 'р', s: 'с', t: 'т', u: 'уүўю', v: 'в', w: 'в', x: 'хкс',
+  y: 'йиыю', z: 'з',
+};
+function repairBrandSpelling(text, brand) {
+  const b = String(brand || '').trim();
+  if (b.length < 5 || !/^[A-Za-z][A-Za-z0-9 -]*$/.test(b)) return text;
+  let out = String(text || '');
+  for (let k = b.length - 1; k >= Math.ceil(b.length * 0.5); k--) {
+    const head = escapeRe(b.slice(0, k));
+    const tail = b.slice(k).toLowerCase().split('').map(ch => (TRANSLIT[ch] ? `[${TRANSLIT[ch]}]` : null));
+    if (tail.some(x => !x)) continue;
+    const re = new RegExp(`(?<![\\p{L}\\p{N}])${head}${tail.join('')}`, 'giu');
+    out = out.replace(re, b);
+  }
+  return out;
+}
+
+// A case ending glued to the Latin brand is written in the page's script: on a
+// Cyrillic page "Neyrogrinni" / "Neyrogrinning" become "Neyrogrinни" /
+// "Neyrogrinнинг" (the translator mixed both on job moPO1Til7LGA).
+const LATIN_SUFFIX_TO_CYRILLIC = [
+  ["o'", 'ў'], ['oʻ', 'ў'], ['o‘', 'ў'], ['o’', 'ў'], ["g'", 'ғ'], ['gʻ', 'ғ'], ['g‘', 'ғ'], ['g’', 'ғ'],
+  ['sh', 'ш'], ['ch', 'ч'], ['ng', 'нг'], ['ya', 'я'], ['yo', 'ё'], ['yu', 'ю'], ['ye', 'е'],
+  ['a', 'а'], ['b', 'б'], ['d', 'д'], ['e', 'е'], ['f', 'ф'], ['g', 'г'], ['h', 'ҳ'], ['i', 'и'], ['j', 'ж'],
+  ['k', 'к'], ['l', 'л'], ['m', 'м'], ['n', 'н'], ['o', 'о'], ['p', 'п'], ['q', 'қ'], ['r', 'р'], ['s', 'с'],
+  ['t', 'т'], ['u', 'у'], ['v', 'в'], ['x', 'х'], ['y', 'й'], ['z', 'з'],
+];
+function suffixToCyrillic(suffix) {
+  let rest = suffix;
+  let out = '';
+  while (rest) {
+    const hit = LATIN_SUFFIX_TO_CYRILLIC.find(([lat]) => rest.startsWith(lat));
+    if (!hit) return null;
+    out += hit[1];
+    rest = rest.slice(hit[0].length);
+  }
+  return out;
+}
+const CYRILLIC_LANGS = new Set(['ru', 'uk', 'be', 'bg', 'kk', 'ky', 'tg', 'mk', 'mn']);
+function pageIsCyrillic(params) {
+  const p = params || {};
+  if (/cyr|кир/i.test(String(p.script || ''))) return true;
+  if (/lat/i.test(String(p.script || ''))) return false;
+  try { return CYRILLIC_LANGS.has(String(require('./util/lang').langCode(p.language) || '').split('-')[0]); }
+  catch { return false; }
+}
+function cyrillicBrandSuffix(text, brand) {
+  const b = String(brand || '').trim();
+  if (!b || !/^[A-Za-z][A-Za-z0-9 -]*[A-Za-z0-9]$/.test(b)) return text;
+  const re = new RegExp(`(?<![\\p{L}\\p{N}])(${escapeRe(b)})([a-z][a-z'ʻ‘’]{0,6})(?![\\p{L}\\p{N}])`, 'gu');
+  return String(text || '').replace(re, (whole, name, suffix) => {
+    const cyr = suffixToCyrillic(suffix);
+    return cyr ? name + cyr : whole;
+  });
+}
+
 function enforceConsistency(translations, brief, params) {
   const b = brief || {};
   const gl = (b.glossary && typeof b.glossary === 'object') ? b.glossary : {};
@@ -1227,9 +1426,18 @@ function enforceConsistency(translations, brief, params) {
     const s = String(src || '').trim();
     if (s.length >= 4 && brandLike(s) && s.toLowerCase() !== offer.toLowerCase() && !boundaryRe(s).test(offer)) rules.push({ s, t: offer });
   }
-  if (!rules.length) return { hits: 0 };
-  rules.sort((a, c) => c.s.length - a.s.length); // longest source wins over a substring
   let hits = 0;
+  if (offer) {
+    for (const gid of Object.keys(translations)) {
+      const v = translations[gid];
+      if (typeof v !== 'string' || !v) continue;
+      let fixed = repairBrandSpelling(v, offer);
+      if (pageIsCyrillic(params)) fixed = cyrillicBrandSuffix(fixed, offer);
+      if (fixed !== v) { translations[gid] = fixed; hits++; }
+    }
+  }
+  if (!rules.length) return { hits };
+  rules.sort((a, c) => c.s.length - a.s.length); // longest source wins over a substring
   for (const gid of Object.keys(translations)) {
     let v = translations[gid];
     if (typeof v !== 'string' || !v) continue;
@@ -1360,4 +1568,8 @@ function collectReviewImages(allFiles, siteRoot) {
   return out;
 }
 
-module.exports = { runJob, enforceConsistency, verifyConsistency, isDesignBanner, adaptInlineScriptsPromo };
+module.exports = {
+  runJob, enforceConsistency, verifyConsistency, isDesignBanner, adaptInlineScriptsPromo, collectVisibleText, repairBrandSpelling, cyrillicBrandSuffix,
+  // The image stage is shared with the "adapt the offer" service.
+  processImages, loadOfferPhotos, collectReviewImages, buildReferenceBlob, isReferenced, adaptWordsReason,
+};

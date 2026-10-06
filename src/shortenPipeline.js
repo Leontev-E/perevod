@@ -22,6 +22,7 @@ const {
   allocateSectionBudgets,
   applyValidatedRewrites,
   evaluateSignoff,
+  blockingFailures,
 } = require('./shortenPolicy');
 
 const TEXT_EXTS = new Set(['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json']);
@@ -32,8 +33,10 @@ const PLAN_CHARS = Math.max(50000, parseInt(process.env.SHORTEN_PLAN_CHARS || '1
 // 46-59 units failed while blocks of 13 passed. Cap BOTH dimensions: chars for
 // input, units for output. Smaller batches also parallelise better across the
 // SHORTEN_CONCURRENCY workers, so wall-clock drops rather than rising.
-const WRITE_BATCH_CHARS = Math.max(2500, parseInt(process.env.SHORTEN_BATCH_CHARS || '7000', 10));
-const WRITE_BATCH_UNITS = Math.max(4, parseInt(process.env.SHORTEN_BATCH_UNITS || '20', 10));
+// 2026-09-23, GPT-6 Astra: a 7000-char block took up to 3.5 min at high effort and
+// the whole stage waited for it; half-size blocks run in parallel instead.
+const WRITE_BATCH_CHARS = Math.max(2500, parseInt(process.env.SHORTEN_BATCH_CHARS || '4000', 10));
+const WRITE_BATCH_UNITS = Math.max(4, parseInt(process.env.SHORTEN_BATCH_UNITS || '12', 10));
 const AUDIT_CHARS = Math.max(50000, parseInt(process.env.SHORTEN_AUDIT_CHARS || '140000', 10));
 
 function boundedInteger(value, fallback, minimum, maximum) {
@@ -61,7 +64,7 @@ function tighteningCallLimit() {
 function writerStageComplete(options) {
   const o = options || {};
   return o.responseComplete === true
-    && (!Array.isArray(o.validationFailures) || o.validationFailures.length === 0)
+    && blockingFailures(o.validationFailures).length === 0
     && Number(o.finalWords) <= Number(o.upperTarget);
 }
 
@@ -142,6 +145,14 @@ function scanSite(siteRoot, id) {
     }
     if (!processor) continue;
 
+    // How many times each exact text appears in this file: a short label that
+    // repeats is interface, not copy (see classifyUnit, repeated-label).
+    const repeats = new Map();
+    for (const unit of processor.units || []) {
+      const key = String(unit.text || '').trim();
+      if (key) repeats.set(key, (repeats.get(key) || 0) + 1);
+    }
+
     const localUnits = [];
     for (const unit of processor.units || []) {
       const gid = `s${gidCounter++}`;
@@ -152,6 +163,7 @@ function scanSite(siteRoot, id) {
         relpath: file.relpath,
         sectionId,
         words: countWords(unit.text),
+        repeats: repeats.get(String(unit.text || '').trim()) || 1,
       };
       const classification = classifyUnit(item);
       item.shortening = classification;
@@ -273,9 +285,12 @@ async function buildWholeSitePlan(units, params, requestedTarget, id) {
     const mid = Math.ceil(units.length / 2);
     const halves = [units.slice(0, mid), units.slice(mid)];
     const totalW = units.reduce((sum, unit) => sum + unit.words, 0) || 1;
+    // Halves are half the prompt and get a shorter leash: after a whole-site
+    // attempt that ran out of time the job must not wait another seven minutes.
     const retried = await Promise.all(halves.map(half => shortenAgent.planSite(half, {
       requestedTarget: Math.max(1, Math.round(requestedTarget * (half.reduce((s, u) => s + u.words, 0) || 1) / totalW)),
       mustPreserve: params.mustPreserve,
+      deadlineMs: 240000,
     })));
     const merged = mergePlannerParts(retried, units);
     log(id, merged.complete ? 'progress' : 'warn',
@@ -395,6 +410,25 @@ function buildWriterBatches(units, sections, budgets) {
   return batches;
 }
 
+// Neighbours of every fragment in the ORIGINAL page order, for the moved-copy
+// check. Later rounds send only a subset of fragments, with their text
+// already shortened, so the neighbours have to come from the whole page.
+function pageNeighbours(pageUnits, currentTranslations) {
+  const index = new Map(pageUnits.map((unit, i) => [String(unit.gid), i]));
+  return (gid) => {
+    const i = index.get(String(gid));
+    if (i == null) return { own: [], neighbours: [] };
+    const unit = pageUnits[i];
+    const current = currentTranslations() || {};
+    const describe = (n) => {
+      if (!n || n.sectionId !== unit.sectionId) return null;
+      const now = Object.prototype.hasOwnProperty.call(current, n.gid) ? current[n.gid] : n.text;
+      return { gid: String(n.gid), texts: [n.text, now], omitted: !String(now || '').trim() };
+    };
+    return { own: [unit.text], neighbours: [describe(pageUnits[i - 1]), describe(pageUnits[i + 1])].filter(Boolean) };
+  };
+}
+
 async function runWriter(units, sections, budgets, plan, params, id, label, writerOptions) {
   const extra = typeof writerOptions === 'string'
     ? { auditNotes: writerOptions }
@@ -407,6 +441,7 @@ async function runWriter(units, sections, budgets, plan, params, id, label, writ
   const attemptedUnits = batches.flatMap(batch => batch.units);
   const agentOptions = { ...extra };
   delete agentOptions.maxCalls;
+  delete agentOptions.neighboursOf;
   const limit = pLimit(SHORTEN_CONCURRENCY);
   const results = await Promise.all(batches.map((batch, i) => limit(async () => {
     let result;
@@ -429,7 +464,7 @@ async function runWriter(units, sections, budgets, plan, params, id, label, writ
   const items = results.flatMap(result => result.rewrites || []);
   const complete = results.every(result => result.complete === true);
   const vias = results.map(result => result.via || 'none');
-  const applied = applyValidatedRewrites(attemptedUnits, items);
+  const applied = applyValidatedRewrites(attemptedUnits, items, { neighboursOf: extra.neighboursOf });
   return {
     ...applied,
     responseComplete: complete,
@@ -473,6 +508,12 @@ function chooseTighteningUnits(units, translations, sections, budgets, upperTarg
     selected.push(...candidate.list);
     covered += candidate.reducible;
     if (covered >= excess) break;
+  }
+  // Every section sits inside its own budget yet the whole is still over the
+  // ceiling (budgets drawn for a different set of fragments): tighten all of
+  // them rather than stop with "no candidates" (job WKAkJ5o9RU1D).
+  if (!selected.length && excess > 0) {
+    for (const list of bySection.values()) selected.push(...list.filter(unit => unit.text.trim()));
   }
   return selected;
 }
@@ -677,8 +718,17 @@ async function convergeToTarget(options) {
 }
 
 function protectedFingerprints(units) {
-  const counts = new Map();
+  // The re-scan of a rebuilt file carries no `repeats`; count them here so a
+  // repeated label is protected on both sides of the comparison (without this
+  // every file with one rolled back as "protected copy changed").
+  const repeats = new Map();
   for (const unit of units || []) {
+    const key = String(unit.text || '').trim();
+    if (key) repeats.set(key, (repeats.get(key) || 0) + 1);
+  }
+  const counts = new Map();
+  for (const raw of units || []) {
+    const unit = { ...raw, repeats: repeats.get(String(raw.text || '').trim()) || 1 };
     if (classifyUnit(unit).action !== 'protected') continue;
     const key = JSON.stringify([unit.kind, unit.ctx || '', unit.scope || '', unit.text]);
     counts.set(key, (counts.get(key) || 0) + 1);
@@ -848,21 +898,51 @@ function mergeAudits(results) {
   return { audit, complete };
 }
 
-async function runIndependentAudit(sourceUnits, candidateUnits, plan, params, id) {
+async function runIndependentAudit(sourceUnits, candidateUnits, plan, params, id, budget, { secondOpinion = false } = {}) {
   const chunks = auditChunks(sourceUnits, candidateUnits);
   const limit = pLimit(SHORTEN_CONCURRENCY);
+  const auditChunk = chunk => shortenAgent.auditSite(chunk.source, chunk.candidate, plan, { mustPreserve: params.mustPreserve, budget });
   const results = await Promise.all(chunks.map((chunk, i) => limit(async () => {
-    const result = await shortenAgent.auditSite(
-      chunk.source,
-      chunk.candidate,
-      plan,
-      { mustPreserve: params.mustPreserve },
-    );
+    const firstP = auditChunk(chunk).catch(() => null);
+    const secondP = secondOpinion ? auditChunk(chunk).catch(() => null) : null;
+    const result = await firstP;
+    // The second reader may not hold the job up: it gets a short grace after
+    // the first one answered (an audit took 45 s to 6 min on 2026-09-24).
+    let second = null;
+    if (secondP) {
+      let timer = null;
+      second = await Promise.race([secondP, new Promise(resolve => { timer = setTimeout(() => resolve(null), secondOpinionGraceMs()); })]);
+      clearTimeout(timer);
+    }
+    if ((!result || !result.complete) && second && second.complete) {
+      log(id, 'progress', `Независимый аудитор: часть ${i + 1}/${chunks.length} (второй читатель, ${second.audit.verdict}).`);
+      return second;
+    }
+    if (!result) return { complete: false, via: 'none', audit: { verdict: 'review', issues: [], repairUnitIds: [], summary: '' } };
     log(id, result.complete ? 'progress' : 'warn',
       `Независимый аудитор: часть ${i + 1}/${chunks.length} (${result.via || 'нет ответа'}, ${result.audit.verdict}).`);
-    return result;
+    return withSecondOpinion(result, second, id);
   })));
   return mergeAudits(results);
+}
+
+function secondOpinionGraceMs() {
+  const v = Number(process.env.SHORTEN_SECOND_AUDIT_GRACE_MS);
+  return Number.isFinite(v) && v >= 0 ? v : 60000;
+}
+
+// A second, independent reading of the same copy: an auditor misses different
+// things on each pass (job lEKvlwj8WH-U, 2026-09-24: 2 issues on the first
+// reading, 8 on the next one, a distorted headline among them, and the one
+// repair round had already been spent). Its findings are added to the first
+// reader's before the repair; a second reader that failed or found nothing
+// changes nothing.
+function withSecondOpinion(result, second, id) {
+  if (!result || !result.complete) return result;
+  if (!second || !second.complete || second.audit.verdict !== 'review' || !(second.audit.issues || []).length) return result;
+  const merged = mergeAudits([result, second]);
+  if (id) log(id, 'progress', `Второй независимый аудитор: ещё ${(second.audit.issues || []).length} замечаний.`);
+  return { ...result, audit: merged.audit, complete: merged.complete, via: uniqueStrings([result.via, second.via]).join('+') };
 }
 
 function issueNotes(audit) {
@@ -971,6 +1051,9 @@ async function runJob(job) {
     let plan = fallbackPlan(units);
     let target = preliminary;
     let translations = Object.fromEntries(units.map(unit => [unit.gid, unit.text]));
+    // Whole-page neighbours for the moved-copy check, shared by the writer,
+    // the tightening rounds and the audit repair (all in different blocks).
+    const neighboursOf = pageNeighbours(units, () => translations);
     let writerStats = { rewritten: 0, kept: units.length, omitted: 0, rejected: 0, missing: 0 };
     let writerCalls = 0;
     let writerResponsesComplete = true;
@@ -1023,6 +1106,7 @@ async function runJob(job) {
           wholeSiteUpper: target.upper,
           currentWords: sourceWords,
           convergenceRound: 0,
+          neighboursOf,
         },
       );
       translations = written.translations;
@@ -1073,6 +1157,7 @@ async function runJob(job) {
                 currentWords: beforeWords,
                 convergenceRound: round,
                 maxCalls: remainingCalls,
+                neighboursOf,
               },
             );
           },
@@ -1146,7 +1231,14 @@ async function runJob(job) {
     let candidateUnits = candidateUnitsFromMap(units, translations);
     if (preliminary.requestedTarget < sourceWords) {
       log(id, 'step', 'Независимо сравниваем сокращённый текст с оригиналом…');
-      let audited = await runIndependentAudit(units, candidateUnits, plan, job.params, id);
+      const auditBudget = () => ({
+        sourceWords,
+        target: target.effectiveTarget,
+        lower: target.lower,
+        upper: target.upper,
+        candidateWords: countCandidateWords(units, translations),
+      });
+      let audited = await runIndependentAudit(units, candidateUnits, plan, job.params, id, auditBudget(), { secondOpinion: true });
       audit = audited.audit;
       report.stages.auditor = audited.complete;
 
@@ -1214,7 +1306,7 @@ async function runJob(job) {
             job.params,
             id,
             'Ремонт по аудиту',
-            issueNotes(audit),
+            { auditNotes: issueNotes(audit), neighboursOf },
           );
           writerCalls += repaired.calls;
           writerResponsesComplete = combineWriterResponses(writerResponsesComplete, repaired.responseComplete);
@@ -1235,6 +1327,81 @@ async function runJob(job) {
                 translations[unit.gid] = repaired.translations[unit.gid];
               }
             }
+          }
+          // The repair gave meaning back and pushed the copy over the range
+          // the buyer ordered (job 8QCyr-GM7Znl: 1343 words against 1140–1260).
+          // The rest of the page is tightened once more; the fragments the
+          // auditor asked to repair stay exactly as repaired.
+          if (countCandidateWords(units, translations) > target.upper) {
+            const repaired = units.filter(unit => repairIds.has(unit.gid));
+            const keptWords = repaired.reduce((sum, unit) => sum + countWords(
+              Object.prototype.hasOwnProperty.call(translations, unit.gid) ? translations[unit.gid] : unit.text), 0);
+            const rest = units.filter(unit => !repairIds.has(unit.gid));
+            const restTarget = {
+              ...target,
+              effectiveTarget: Math.max(1, target.effectiveTarget - keptWords),
+              lower: Math.max(0, target.lower - keptWords),
+              upper: Math.max(1, target.upper - keptWords),
+            };
+            log(id, 'step', `После смыслового ремонта ${countCandidateWords(units, translations)} слов — уплотняем остальные блоки до ≤${target.upper}…`);
+            // Budgets for the fragments that may still move, drawn against the
+            // room left once the repaired ones are counted.
+            const restSections = sections
+              .map(section => {
+                const sourceWords = rest
+                  .filter(unit => unit.sectionId === section.sectionId)
+                  .reduce((sum, unit) => sum + countWords(Object.prototype.hasOwnProperty.call(translations, unit.gid) ? translations[unit.gid] : unit.text), 0);
+                return { ...section, sourceWords, minimumWords: Math.min(sourceWords, Math.max(0, Number(section.minimumWords) || 0)) };
+              })
+              .filter(section => section.sourceWords > 0);
+            const restBudgets = allocateSectionBudgets(restSections, restTarget.effectiveTarget).budgets;
+            const post = await convergeToTarget({
+              units: rest,
+              translations,
+              sections: restSections,
+              budgets: restBudgets,
+              target: restTarget,
+              maxRounds: 3,
+              maxCalls: tighteningCallLimit(),
+              initialFailures: [],
+              initialResponseComplete: true,
+              rewriteRound: async ({
+                round,
+                units: selected,
+                sections: selectedSections,
+                budgets: roundBudgets,
+                beforeWords,
+                remainingCalls,
+              }) => runWriter(
+                selected,
+                selectedSections,
+                roundBudgets,
+                plan,
+                job.params,
+                id,
+                `Уплотнение после ремонта ${round}`,
+                {
+                  hardTarget: true,
+                  wholeSiteTarget: target.effectiveTarget,
+                  wholeSiteUpper: target.upper,
+                  currentWords: beforeWords + keptWords,
+                  convergenceRound: round,
+                  maxCalls: remainingCalls,
+                  neighboursOf,
+                },
+              ),
+            });
+            writerCalls += post.calls;
+            const tightened = { ...translations, ...post.translations };
+            const changedFiles = uniqueStrings(rest
+              .filter(unit => tightened[unit.gid] !== translations[unit.gid])
+              .map(unit => unit.relpath));
+            const acceptedTighten = applyCandidates(scan.perFile, tightened, backupDir, id, report, 'post-repair-tighten', changedFiles);
+            for (const unit of rest) {
+              if (acceptedTighten.has(unit.relpath)) translations[unit.gid] = tightened[unit.gid];
+            }
+            candidateUnits = candidateUnitsFromMap(units, translations);
+            log(id, 'progress', `После уплотнения: ${countCandidateWords(units, translations)} слов (допуск ${target.lower}–${target.upper}).`);
           }
           // The auditor asks for meaning back, and the writer obliges by adding
           // words — measured 2026-08-05: a converged 976 became 1091 after
@@ -1296,7 +1463,7 @@ async function runJob(job) {
             report.convergence.stopReason = 'target-met-after-audit-repair';
           }
           log(id, 'step', 'Повторно проверяем исправленные смысловые блоки…');
-          audited = await runIndependentAudit(units, candidateUnits, plan, job.params, id);
+          audited = await runIndependentAudit(units, candidateUnits, plan, job.params, id, auditBudget());
           audit = audited.audit;
           report.stages.auditor = audited.complete;
         }
@@ -1441,6 +1608,9 @@ async function runJob(job) {
 
 module.exports = {
   runJob,
+  withSecondOpinion,
+  mergeAudits,
+  runIndependentAudit,
   scanSite,
   sectionDescriptors,
   buildWriterBatches,
@@ -1451,4 +1621,6 @@ module.exports = {
   combineWriterResponses,
   integritySnapshot,
   verifyIntegrity,
+  protectedFingerprints,
+  missingProtected,
 };

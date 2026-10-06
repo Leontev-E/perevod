@@ -12,9 +12,11 @@
 //
 // The recognition patterns are deliberately morphological stems (matched with
 // `test`, not equality) because every language here inflects these nouns.
+// A stem must start a word, and whole words that merely START like a form word
+// are listed in NOT_FORM_WORDS below.
 const { langCode } = require('./util/lang');
 
-const FORM_FAMILY_PATTERNS = [
+const RAW_FORM_FAMILY_PATTERNS = [
   ['capsule', /capsul|cápsul|kapsu|kapsl|kapsel|kapszul|kaps[üu]l|капсул|κάψουλ|كبسول|viên\s+nang/iu],
   ['tablet', /tablet|tablett|tableta|tabletk|tabl[eė]t|comprim|pastill|pastyl|\bpills?\b|таблет|δισκί|ταμπλέτ|vi[êe]n\s+n[ée]n/iu],
   // Hungarian "kúp" needs its accent or its plural: a bare "kup" also starts the
@@ -25,14 +27,40 @@ const FORM_FAMILY_PATTERNS = [
   ['spray', /spray|sprej|spr[üu]h|sprey|espray|спре[йяю]|спрей/iu],
   ['drops', /\bdrops?\b|kropl|pic[ăa]tur|\bgotas\b|gouttes|tropfen|kapky|kvapky|csepp|damla|капл[ияюе]|капк|томчи|σταγόν/iu],
   ['syrup', /syrup|syrop|sirop|sirup|sciroppo|jarabe|xarope|[şs]urup|szirup|сироп|σιρόπ|шарбат/iu],
-  ['ointment', /ointment|unguent|onguent|pomad|pommade|ma[śs][ćc]|\bmasti?\b|mazilo|ken[őo]cs|merhem|\bsalb|\bsalv[eė]?\b|ziede|tepal|маз[ьия]|мазе|маст|мехлем|мал[ҳхh]ам|жақпа\s+май|αλοιφ|مرهم/iu],
-  ['gel', /\bgel(?:e|es|u|ul|uri|om|a|i|em|ów)?\b|\b[żz]el(?:e|u|em|i)?\b|\bg[ée]l\b|\bjel\b|гел[ьяюеийi]|\bгел\b|τζελ/iu],
+  ['ointment', /ointment|unguent|onguent|pomad|pommade|ma[śs](?:[ćc]|ci(?:ą|a|ach|ami|om)?)(?![\p{L}\p{M}\p{N}])|\bmasti?\b|mazilo|ken[őo]cs|merhem|\bsalb|\bsalv[eė]?\b|ziede|tepal|маз[ьияі]|мазе|мехлем|мал[ҳхh]ам|жақпа\s+май|αλοιφ|مرهم/iu],
+  ['gel', /\bgel(?:e|es|u|ul|uri|om|a|i|em|ów)?\b|\b[żz]el(?:e|u|em|i)?\b|\bg[ée]l\b|\bjel\b|гел[ьяюеийi]|\bгел\b|геллар|τζελ/iu],
   ['cream', /cream|cr[èe]me|crema|creme|krem|kr[ée]m|crem[ăa]|крем|κρέμα/iu],
-  ['powder', /powder|prosz|pr[áa][šs]ek|pr[áa][šs]ok|pulber|pulver|poudre|\bpolvo\b|порош|прах\b|кукун|ұнтақ|σκόν/iu],
+  ['powder', /powder|proszk|proszek|pr[áa][šs]ek|pr[áa][šs]ok|pulber|pulver|poudre|\bpolvo\b|порош|прах\b|кукун|ұнтақ|σκόν/iu],
   ['balm', /\bbalms?\b|balsam|balzam|b[áa]lsamo|бальзам/iu],
   ['serum', /\bserum|s[ée]rum|сыворотк|зардоб/iu],
   ['tea', /herbal\s+tea|\btea\b|herbat|tisane|infusi[óo]n|ceai|\btee\b|\bчай\b|\bчой\b|\bшай\b/iu],
 ];
+
+// JavaScript's \b only knows ASCII letters, so "geležiniu" (Lithuanian: iron)
+// had a "boundary" after "gele" and read as gel, "zelżało" (Polish: eased) as
+// Polish "żel". Every \b in the patterns becomes a real Unicode word boundary.
+const WORD_CHAR = '[\\p{L}\\p{M}\\p{N}]';
+const UNICODE_BOUNDARY = `(?:(?<=${WORD_CHAR})(?!${WORD_CHAR})|(?<!${WORD_CHAR})(?=${WORD_CHAR}))`;
+const FORM_FAMILY_PATTERNS = RAW_FORM_FAMILY_PATTERNS.map(([family, re]) => [
+  family,
+  new RegExp(re.source.split('\\b').join(UNICODE_BOUNDARY), re.flags.includes('u') ? re.flags : re.flags + 'u'),
+]);
+
+// Whole words that start like a form word but are not one. Matched against the
+// full word, diacritics removed. Every entry was a false hit on a real landing:
+// the Hungarian "tapasztalták" (they experienced) read as a patch put
+// "prostate" on the list of words to rewrite and the copy lost its meaning
+// (job sjXPbZh7IJgY, 2026-09-23).
+const NOT_FORM_WORDS = new RegExp('^(?:' + [
+  'tapasztal',          // hu: experience            (tapasz = patch)
+  'tasakaal',           // et: balance               (tasak = sachet)
+  'kremzl',             // lt: cartilage             (krem = cream)
+  'kremer', 'кремер',   // a surname                 (krem, крем = cream)
+  'kreml(?!ar)', 'кремл(?!ар)', // Kremlin, not uz "кремлар" (creams)
+  'кремн',              // ru: silicon, flint        (крем = cream)
+  'капкан',             // ru: trap                  (капк = bg drops)
+  'свечен',             // ru: glow                  (свеч = suppository)
+].join('|') + ')', 'iu');
 
 // Families whose words are distinctive enough to scan a whole page for. "tea",
 // "balm" and "serum" are left out: they show up in ingredient lists and generic
@@ -167,12 +195,13 @@ function normalizeForMatch(value) {
   return String(value == null ? '' : value).normalize('NFKD').replace(/\p{M}/gu, '');
 }
 
-// Family of a single form word/phrase ('' when unknown).
+// Family of a single form word/phrase ('' when unknown). Same word rules as
+// the page scan: the stem must start a word, and false friends do not count.
 function familyOf(value) {
   const text = normalizeForMatch(value);
   if (!text.trim()) return '';
-  const hit = FORM_FAMILY_PATTERNS.find(([, re]) => re.test(text));
-  return hit ? hit[0] : '';
+  const hits = familiesInText(text, { families: null });
+  return hits.length ? hits[0].family : '';
 }
 
 // Canonical target term for a family in this job's language ('' when the
@@ -214,7 +243,9 @@ function familiesInText(text, { families = SCANNABLE_FAMILIES } = {}) {
       // not the stem the regex happened to stop at.
       let end = start + match[0].length;
       while (end < raw.length && LETTER_RE.test(raw[end])) end++;
-      out.push({ family, term: raw.slice(start, end), index: start });
+      const term = raw.slice(start, end);
+      if (NOT_FORM_WORDS.test(normalizeForMatch(term))) continue;
+      out.push({ family, term, index: start });
     }
   }
   return out;
@@ -237,6 +268,7 @@ function foreignFormFamilies(text, requestedFamily) {
 
 module.exports = {
   FORM_FAMILY_PATTERNS,
+  NOT_FORM_WORDS,
   FORM_TARGET_TERMS,
   SCANNABLE_FAMILIES,
   SIGNAL_FAMILIES,

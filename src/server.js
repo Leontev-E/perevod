@@ -19,6 +19,7 @@ const { defaultsFor } = require('./util/lang');
 const { parseUploadParams } = require('./uploadParams');
 const { parseShortenParams } = require('./shortenParams');
 const { parseAdaptParams } = require('./adaptParams');
+const { normalizeOfferPhotos, writeOfferPhotos, MAX_PHOTOS } = require('./offerPhotos');
 
 const app = express();
 app.disable('x-powered-by');
@@ -148,24 +149,22 @@ app.get('/', requireAuth, async (req, res) => res.send(ui.uploadPage(pageState(a
 app.get('/shorten', requireAuth, async (req, res) => res.send(ui.shortenPage(pageState(await cachedBalance()))));
 app.get('/adapt', requireAuth, async (req, res) => res.send(ui.adaptPage(pageState(await cachedBalance()))));
 
-const uploadFields = upload.fields([{ name: 'archive', maxCount: 1 }, { name: 'offerPhotos', maxCount: 8 }]);
-app.post('/upload', requireAuth, uploadFields, (req, res) => {
+const uploadFields = upload.fields([{ name: 'archive', maxCount: 1 }, { name: 'offerPhotos', maxCount: MAX_PHOTOS }]);
+app.post('/upload', requireAuth, uploadFields, async (req, res) => {
   if (!settings.hasTextProvider()) return res.redirect('/settings?nokey=1');
   const archive = req.files && req.files.archive && req.files.archive[0];
   if (!archive) return res.status(400).send('Нет файла архива');
+  let photos;
+  try {
+    photos = await normalizeOfferPhotos(req.files && req.files.offerPhotos);
+  } catch (error) {
+    return res.status(400).type('text').send(String(error.message || error));
+  }
   const params = parseUploadParams(req.body);
   const job = jobsStore.createJob(params);
   const jd = jobsStore.jobDir(job.id);
   fs.writeFileSync(path.join(jd, 'upload.zip'), archive.buffer);
-  const offer = (req.files && req.files.offerPhotos) || [];
-  if (offer.length) {
-    const od = path.join(jd, 'offer');
-    fs.mkdirSync(od, { recursive: true });
-    offer.forEach((f, i) => {
-      const ext = (path.extname(f.originalname || '') || '.png').toLowerCase();
-      fs.writeFileSync(path.join(od, `offer${i}${ext}`), f.buffer);
-    });
-  }
+  writeOfferPhotos(jd, photos);
   setImmediate(() => pipeline.runJob(jobsStore.getJob(job.id)));
   res.redirect('/job/' + job.id);
 });
@@ -188,22 +187,26 @@ app.post('/shorten-upload', requireAuth, shortenUpload, (req, res) => {
   return res.redirect('/job/' + job.id);
 });
 
-// Change the offer's vertical and/or form factor, with no translation and no
-// shortening: the archive comes back in its own language, same length.
-const adaptUpload = upload.single('archive');
-app.post('/adapt-upload', requireAuth, adaptUpload, (req, res) => {
+// Change the offer (its name, product photos, vertical and/or form factor),
+// with no translation and no shortening: the archive comes back in its own
+// language, same length.
+const adaptUpload = upload.fields([{ name: 'archive', maxCount: 1 }, { name: 'offerPhotos', maxCount: MAX_PHOTOS }]);
+app.post('/adapt-upload', requireAuth, adaptUpload, async (req, res) => {
   if (!settings.hasTextProvider()) return res.redirect('/settings?nokey=1');
-  if (!req.file) return res.status(400).send('Нет файла архива');
-  let params;
+  const archive = req.files && req.files.archive && req.files.archive[0];
+  if (!archive) return res.status(400).send('Нет файла архива');
+  let params, photos;
   try {
-    params = parseAdaptParams(req.body);
+    photos = await normalizeOfferPhotos(req.files && req.files.offerPhotos);
+    params = parseAdaptParams(req.body, { offerPhotos: photos.length });
   } catch (error) {
     return res.status(400).type('text').send('Некорректные параметры: ' + String(error.message || error));
   }
-  params.sourceName = path.basename(req.file.originalname || 'landing.zip');
+  params.sourceName = path.basename(archive.originalname || 'landing.zip');
   const job = jobsStore.createJob(params);
   const jd = jobsStore.jobDir(job.id);
-  fs.writeFileSync(path.join(jd, 'upload.zip'), req.file.buffer);
+  fs.writeFileSync(path.join(jd, 'upload.zip'), archive.buffer);
+  writeOfferPhotos(jd, photos);
   setImmediate(() => adaptPipeline.runJob(jobsStore.getJob(job.id)));
   return res.redirect('/job/' + job.id);
 });
@@ -289,6 +292,16 @@ app.get('/original/:id/*', requireAuth, (req, res) => {
   const target = safeJoin(base, req.params[0] || '');
   if (!target || !fs.existsSync(target)) return res.status(404).end();
   return res.sendFile(target);
+});
+
+// An upload over the limits (a huge archive, a ninth photo) is the buyer's to
+// fix, so it gets a plain answer instead of a server error page.
+app.use((err, req, res, next) => {
+  if (!(err instanceof multer.MulterError)) return next(err);
+  const text = err.code === 'LIMIT_FILE_SIZE'
+    ? `Файл больше ${cfg.maxUploadMb} МБ.`
+    : (err.code === 'LIMIT_UNEXPECTED_FILE' ? `Слишком много файлов: фото оффера можно загрузить не больше ${MAX_PHOTOS}.` : `Загрузка не принята: ${err.message}`);
+  return res.status(400).type('text').send(text);
 });
 
 app.listen(cfg.port, () => {

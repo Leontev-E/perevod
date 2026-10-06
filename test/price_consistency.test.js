@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const {
   applyPriceConsistency, scanPriceResidues, verifyPriceFiles, enforcePriceSignoff, wrapsPriceElements,
+  numericValue, formatLike, formatOldPrice,
 } = require('../src/priceConsistency');
 
 const params = { newPrice: '149', oldPrice: '298', currency: 'PLN' };
@@ -91,4 +92,52 @@ test('the pipeline applies a currency-only edit instead of reporting it forever'
   // A file whose only finding is `currency: 'руб.'` used to be skipped by the
   // `report.checked` guard and then flagged as unresolved by the final verify.
   assert.match(source, /prices\.report\.checked \|\| prices\.report\.currencySlots \|\| prices\.report\.dynamic/);
+});
+
+test('a free offer that says "free" in its current-price slot is resolved, not ambiguous', () => {
+  const html = '<b class="new_price js_new_price price_main">Бепул </b><s class="old_price">880 000 сўм</s>';
+  const scan = scanPriceResidues(html, { newPrice: '0', oldPrice: '880000', currency: 'UZS' });
+  assert.equal(scan.ambiguous.length, 0);
+  assert.equal(scan.unresolved, 0);
+  // A paid offer with a word in the price slot is still worth a look.
+  const paid = scanPriceResidues('<b class="new_price">Скоро</b>', { newPrice: '99', currency: 'UZS' });
+  assert.equal(paid.ambiguous.length, 1);
+});
+
+test('thousands-grouped prices are one number, and a new price keeps the page format', () => {
+  assert.equal(numericValue('880 000'), 880000);
+  assert.equal(numericValue('880\u00A0000'), 880000);
+  assert.equal(numericValue('1.299,90'), 1299.9);
+  assert.equal(numericValue('12,50'), 12.5);
+  assert.equal(numericValue('1\'299'), 1299);
+  assert.equal(formatLike('880 000', '990000'), '990 000');
+  assert.equal(formatLike('1.299,90', '1499.50'), '1.499,50');
+  assert.equal(formatLike('39', '49'), '49');
+  // Correct already: nothing to change.
+  const same = applyPriceConsistency('<s class="old_price">880 000 сўм</s>', { oldPrice: '880000' });
+  assert.equal(same.changed, false);
+  assert.equal(same.content, '<s class="old_price">880 000 сўм</s>');
+  // A different price: rewritten whole, in the page's format.
+  const moved = applyPriceConsistency('<s class="old_price">780 000 сўм</s>', { oldPrice: '880000' });
+  assert.equal(moved.content, '<s class="old_price">880 000 сўм</s>');
+});
+
+test('a thousands gap written as an HTML entity stays one number and keeps its entity', () => {
+  const params = { newPrice: '990000', oldPrice: '1980000' };
+  assert.equal(applyPriceConsistency('<div class="old-price"> 13&nbsp;000 kes </div>', params).content, '<div class="old-price"> 1&nbsp;980&nbsp;000 kes </div>');
+  assert.equal(applyPriceConsistency('<s class="old_price">1&#160;299 Kč</s>', params).content, '<s class="old_price">1&#160;980&#160;000 Kč</s>');
+  const same = applyPriceConsistency('<span class="price_new">990&nbsp;000</span>', params);
+  assert.equal(same.changed, false);
+  assert.equal(numericValue('13&nbsp;000'), 13000);
+});
+
+test('a free offer keeps its crossed-out old price as a price (job 1UiXlhFuqWFp)', () => {
+  const html = '<s><span class="js_old_price price_old">Бепул</span></s> <b class="new_price js_new_price price_main">Бепул </b>';
+  const out = applyPriceConsistency(html, { newPrice: '0', oldPrice: '880000', currency: 'UZS', currencyFormat: '123 000 сўм' });
+  assert.match(out.content, /<span class="js_old_price price_old">880 000 сўм<\/span>/);
+  assert.match(out.content, /price_main">Бепул <\/b>/);
+  assert.equal(formatOldPrice('880000', { currency: 'UZS' }), '880 000 UZS');
+  // A plain label in an old-price element is left alone.
+  const label = applyPriceConsistency('<span class="old-price-label">Régi ár</span>', { oldPrice: '880000' });
+  assert.equal(label.content, '<span class="old-price-label">Régi ár</span>');
 });

@@ -136,6 +136,17 @@ function formTargetsAgree(first, second) {
   return right.some(value => left.has(value));
 }
 
+// Promo mechanics are not packaging: "guess which box hides the 50% discount"
+// was listed by the analysis as a package phrase of the old form (job
+// b-So92Ix7aWM), the repair rightly left it alone, and the final file scan,
+// which trusts the list and not the repair, flagged a clean page for review.
+// A phrase that talks about a discount, a percentage or a promotion names no
+// product form, whatever box or door it mentions.
+const PROMO_PHRASE_RE = /\d\s*%|%\s*\d|(?<!\p{L})(?:kedvezm|akci[óo]|leárazás|скидк|знижк|акци|отстъпк|промо|discount|sale(?!\p{L})|promo|descuent|rebaj|oferta|sconto|offert|rabat|reducere|sleva|zľav|popust|έκπτωσ|indirim)/iu;
+function withoutPromoPhrases(list) {
+  return unique(list).filter(phrase => !PROMO_PHRASE_RE.test(phrase));
+}
+
 function normalizeFormArtifact(raw, requestedForm, options = {}) {
   const requested = clean(requestedForm);
   if (!requested) return { enabled: false };
@@ -164,8 +175,8 @@ function normalizeFormArtifact(raw, requestedForm, options = {}) {
     consensusConfirmed: options.consensusConfirmed === true || source.consensusConfirmed === true,
     sourceProductForms: unique(source.sourceProductForms),
     oldFormTargetVariants: unique(source.oldFormTargetVariants),
-    sourceUsagePhrases: unique(source.sourceUsagePhrases),
-    sourcePackagePhrases: unique(source.sourcePackagePhrases),
+    sourceUsagePhrases: withoutPromoPhrases(source.sourceUsagePhrases),
+    sourcePackagePhrases: withoutPromoPhrases(source.sourcePackagePhrases),
     targetProductForm,
     targetProductFormVariants,
     // Never trust model-authored dosage/route/container details here. The artifact
@@ -197,6 +208,17 @@ function formFactorDirective(params, brief) {
     'Do not invent grams, milliliters, unit counts, dose counts, schedules, or medical instructions.',
     'Do not alter unrelated everyday or technical uses of a matching word.',
   ].join(' ');
+}
+
+// The target form counts when a word STARTS with it: Uzbek, Kazakh, Turkish,
+// Hungarian and Finnish glue case endings on ("томчилар" -> "томчиларни",
+// "томчиларидан"), so a whole-word match reported "0 mentions" on a page
+// that named the form (job sjXPbZh7IJgY). Short words keep both boundaries.
+function literalPrefix(term) {
+  const value = clean(term);
+  if (value.length < 4) return literalBoundary(value);
+  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}`, 'iu');
 }
 
 function literalBoundary(term) {
@@ -263,6 +285,16 @@ function verifyFormFactor(translations, brief, params, { lexiconScan = true } = 
   // SOURCE-language "maść", never its Uzbek translation "малҳам").
   const requestedFamily = formFamily(requested) || formFamily(artifact.targetProductForm);
   const targetKeys = new Set(artifact.targetProductFormVariants.map(v => v.toLocaleLowerCase()));
+  // A package phrase that names no product form ("only 410 packs left",
+  // "which box hides the discount") fits any form: every form comes in a pack.
+  // It is still offered to the repair, but on its own it is only listed for a
+  // human, like a lexicon hit (job rMXtUk1sBaRP: "mindössze ennyi csomag
+  // maradt" put a clean drops page on review).
+  const neutralPackage = new Set(artifact.sourcePackagePhrases
+    .filter(term => !lexicon.familiesInText(term, { families: null }).length)
+    .map(term => term.toLocaleLowerCase()));
+  const hardTerms = new Set([...artifact.sourceUsagePhrases, ...artifact.sourceProductForms, ...artifact.oldFormTargetVariants]
+    .map(term => term.toLocaleLowerCase()));
   const checks = unique([
     ...artifact.sourceUsagePhrases,
     ...artifact.sourcePackagePhrases,
@@ -270,13 +302,16 @@ function verifyFormFactor(translations, brief, params, { lexiconScan = true } = 
     ...artifact.oldFormTargetVariants,
   ])
     .filter(term => !targetKeys.has(term.toLocaleLowerCase()))
-    .map(term => ({ term, re: literalBoundary(term) }))
+    .map(term => {
+      const key = term.toLocaleLowerCase();
+      return { term, re: literalBoundary(term), soft: neutralPackage.has(key) && !hardTerms.has(key) };
+    })
     .filter(item => item.re);
 
   const violations = [];
   const values = translations && typeof translations === 'object' ? translations : {};
   const targetChecks = artifact.targetProductFormVariants
-    .map(term => literalBoundary(term))
+    .map(term => literalPrefix(term))
     .filter(Boolean);
   let targetMentions = 0;
   for (const id of Object.keys(values)) {
@@ -284,13 +319,14 @@ function verifyFormFactor(translations, brief, params, { lexiconScan = true } = 
     if (typeof text !== 'string' || !text) continue;
     const matches = [];
     let firstOffset = Number.POSITIVE_INFINITY;
+    let hardMatches = 0;
     for (const item of checks) {
       const found = item.re.exec(text);
       if (!found) continue;
       matches.push(item.term);
+      if (!item.soft) hardMatches++;
       firstOffset = Math.min(firstOffset, found.index);
     }
-    const hardMatches = matches.length;
     if (lexiconScan && requestedFamily) {
       for (const hit of lexicon.foreignFormFamilies(text, requestedFamily)) {
         if (matches.includes(hit.term)) continue;

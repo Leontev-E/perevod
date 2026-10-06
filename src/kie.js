@@ -72,8 +72,9 @@ async function fetchJson(url, opts = {}, { retries = 3, timeoutMs = 120000, tota
     const t = setTimeout(() => ctrl.abort(), Math.max(1, Math.min(timeoutMs, remaining)));
     try {
       const res = await fetch(url, { ...opts, signal: ctrl.signal });
-      clearTimeout(t);
+      // The timeout covers reading the body too, not only the headers.
       const text = await res.text();
+      clearTimeout(t);
       let json;
       try { json = text ? JSON.parse(text) : {}; } catch { json = { _raw: text }; }
       if (!res.ok) {

@@ -210,7 +210,7 @@ test('sign-off never reports clean success for incomplete AI stages or unsafe ou
 
   for (const patch of [
     { stages: { planner: false, writer: true, auditor: true } },
-    { validationFailures: ['u12'] },
+    { validationFailures: [{ id: 'index.html', reasons: ['file-safety-gate'], round: 'apply' }] },
     { audit: { verdict: 'review', coverageOk: false } },
     { finalWords: 760 },
     { render: { verdict: 'regression' } },
@@ -322,4 +322,146 @@ test('a changed text mislabeled as keep is recovered as a validated rewrite', ()
   assert.equal(applied.stats.rewritten, 1);
   assert.equal(applied.stats.rejected, 0);
   assert.deepEqual(applied.failures, []);
+});
+
+test('a month list inside a script is data, not copy', () => {
+  const { classifyUnit, isDataList } = require('../src/shortenPolicy');
+  const months = 'Januari, Februari, Maret, April, Mei, Juni, Juli, Agustus, September, Oktober, November, Desember';
+  assert.equal(isDataList(months), true);
+  assert.equal(classifyUnit({ kind: 'js', text: months, ctx: 'js-file', scope: 'js-file' }).action, 'protected');
+  // A sentence with commas is still copy.
+  const copy = 'Hello! I am Dr. Thabo Mokoena, a specialist in men\'s health, and for over 30 years I have helped men.';
+  assert.equal(isDataList(copy), false);
+  assert.equal(classifyUnit({ kind: 'js', text: copy, ctx: 'js-file', scope: 'js-file' }).action, 'rewrite');
+});
+
+test('a review author is protected and a review body may be shortened but not emptied (job 36Xu-ZTVXncX)', () => {
+  const { classifyUnit, isPersonNameUnit } = require('../src/shortenPolicy');
+  const scope = 'html>body>div.article__text>div#comments>div.row-y-item.mrgn>div.info';
+  const name = { kind: 'text', text: 'Georgina Balla ', ctx: 'span', scope: scope + '>span.name' };
+  assert.equal(isPersonNameUnit(name), true);
+  assert.equal(classifyUnit(name).action, 'protected');
+  const body = { kind: 'text', text: 'Nálam is ugyanez! A készítmény egyszerűen lenyűgözött!', ctx: 'div', scope: scope + '>div.pg' };
+  const c = classifyUnit(body);
+  assert.equal(c.action, 'rewrite');
+  assert.equal(c.allowOmit, false);
+  // Ordinary article copy may still be omitted.
+  assert.equal(classifyUnit({ kind: 'text', text: 'Most pedig a költségekről szólunk röviden.', ctx: 'p', scope: 'html>body>div.article>p' }).allowOmit, true);
+});
+
+test('a rewrite that narrates the copy from outside is rejected (any language)', () => {
+  const { validateRewrite, narratesFromOutside } = require('../src/shortenPolicy');
+  const unit = { kind: 'text', text: 'Visszaáll a prosztata működése (ennek következtében a férfiaknak visszatér a potenciája)', ctx: 'b', scope: 'html>body>div.article>b' };
+  const bad = validateRewrite(unit, { action: 'rewrite', text: 'A szöveg szerint helyreállhat a prosztata működése, és visszatérhet a potencia.' });
+  assert.equal(bad.ok, false);
+  assert.ok(bad.reasons.includes('meta-narration'));
+  assert.equal(validateRewrite(unit, { action: 'rewrite', text: 'Visszaáll a prosztata működése és a potencia.' }).ok, true);
+  assert.equal(narratesFromOutside('Суставы восстанавливаются.', 'Якобы суставы восстанавливаются.'), true);
+  assert.equal(narratesFromOutside('Joints recover.', 'According to the text, joints recover.'), true);
+  // Already in the source: not the shortener's doing.
+  assert.equal(narratesFromOutside('Allegedly, NASA made it.', 'Allegedly NASA made it.'), false);
+});
+
+test('a rewrite filled with the neighbouring fragment is rejected, a merge is not', () => {
+  const { applyValidatedRewrites } = require('../src/shortenPolicy');
+  const sec = 'index.html::7';
+  const units = [
+    { gid: 'a', kind: 'text', ctx: 'p', scope: 'html>body>p', sectionId: sec, text: 'Most pedig a költségekről beszélünk részletesen.' },
+    { gid: 'b', kind: 'text', ctx: 'p', scope: 'html>body>p', sectionId: sec, text: 'Sajnos a Cardiotensive ára magas, mert a háromértékű fillokin nagyon nehezen nyerhető ki laboratóriumban.' },
+  ];
+  const moved = applyValidatedRewrites(units, [
+    { id: 'a', action: 'rewrite', text: 'Az ár magas: a fillokin nehezen nyerhető ki laboratóriumban.' },
+    { id: 'b', action: 'keep', text: units[1].text },
+  ]);
+  assert.equal(moved.translations.a, units[0].text);
+  assert.ok(moved.failures.some(f => f.id === 'a' && f.reasons.includes('moved-from-neighbour')));
+  const merged = applyValidatedRewrites(units, [
+    { id: 'a', action: 'rewrite', text: 'A költségekről: a Cardiotensive ára magas, a fillokin nehezen nyerhető ki.' },
+    { id: 'b', action: 'omit', text: '' },
+  ]);
+  assert.equal(merged.failures.length, 0);
+});
+
+test('a rewrite may not translate its fragment or start mid-sentence (job WqhJImaAIKd-)', () => {
+  const { validateRewrite, changesLanguage, startsBroken } = require('../src/shortenPolicy');
+  const es = { kind: 'text', ctx: 'div', scope: 'html>body>div.sidebar>div', text: '1. Todos los voluntarios presentaron desaparición de los síntomas de la prostatitis en pocos meses. 2. La micción se normalizó.' };
+  const mixed = validateRewrite(es, { action: 'rewrite', text: '1. Todos perdieron los síntomas de prostatitis en pocos meses. 2. Уринирането се нормализира.' });
+  assert.ok(mixed.reasons.includes('language-changed'));
+  assert.equal(changesLanguage('Членът ми вече не е слаб!', 'Членът ми не е слаб, Adenofrin помогна!'), false);
+  assert.equal(startsBroken('– Доколкото ни е известно, е изчезнал от повечето аптеки. Защо?', 'изчезна от аптеките. Защо?'), true);
+  assert.equal(startsBroken('– Защо изчезна?', '– Защо изчезна от аптеките?'), false);
+});
+
+test('a repeated short label and a name inside an author block are protected', () => {
+  const { classifyUnit } = require('../src/shortenPolicy');
+  assert.equal(classifyUnit({ kind: 'text', text: 'Потребител пише съобщение', ctx: 'p', scope: 'html>body>div.chat>p', repeats: 2 }).reason, 'repeated-label');
+  assert.equal(classifyUnit({ kind: 'text', text: 'Потребител пише съобщение', ctx: 'p', scope: 'html>body>div.chat>p', repeats: 1 }).action, 'rewrite');
+  assert.equal(classifyUnit({ kind: 'text', text: 'Ander Astobieta Odriozola', ctx: 'h3', scope: 'html>body>div.sidebar>div.author>h3' }).reason, 'person-name');
+  // A real heading stays a heading.
+  assert.equal(classifyUnit({ kind: 'text', text: 'КАК БЪЛГАРСКИ УРОЛОГ СПАСЯВА СЕКСУАЛНИЯ ЖИВОТ', ctx: 'h1', scope: 'html>body>div.content>h1' }).reason, 'persuasive-heading');
+});
+
+test('a rewrite the gate rejected is not a reason to hold the archive; a rolled-back file is', () => {
+  const base = {
+    stages: { planner: true, writer: true, auditor: true },
+    target: { effectiveTarget: 700, lower: 665, upper: 735 },
+    finalWords: 700,
+    audit: { verdict: 'ok', coverageOk: true, coreMessagePreserved: true, persuasionPreserved: true, factualFidelity: true },
+    render: { verdict: 'ok' },
+  };
+  assert.equal(policy.evaluateSignoff({ ...base, validationFailures: [{ id: 's75', reasons: ['protected-numbers'] }] }).verdict, 'ok');
+  assert.equal(policy.evaluateSignoff({ ...base, validationFailures: [{ id: 'index.php', reasons: ['file-safety-gate'] }] }).verdict, 'review');
+});
+
+test('number typography is not a changed number', () => {
+  const unit = { kind: 'text', ctx: 'b', scope: 'html>body>b', text: 'Ez a mennyiség kb. 10-15 percre elegendő, 12 000 doboz maradt.' };
+  assert.equal(policy.validateRewrite(unit, { action: 'rewrite', text: 'A készlet 10–15 percre elég, 12000 doboz maradt.' }).ok, true);
+  assert.ok(policy.validateRewrite(unit, { action: 'rewrite', text: 'A készlet gyorsan fogy, 12 000 doboz maradt.' }).reasons.includes('protected-numbers'));
+});
+
+test('a shortening may not grow a fragment or add a disclaimer (job SVvkiG1ZLBS6)', () => {
+  const heading = { gid: 'h', sectionId: 'x', kind: 'text', ctx: 'h2', scope: 'html>body>div.list>h2', text: 'Hozzászólások' };
+  const grew = policy.applyValidatedRewrites([heading], [{ id: 'h', action: 'rewrite', text: 'Hozzászólások, olvasóink tapasztalatai a készítménnyel kapcsolatban röviden összefoglalva.' }]);
+  assert.ok(grew.failures.some(f => f.reasons.includes('grew')));
+  const review = { kind: 'text', ctx: 'div', scope: 'html>body>div#comments>div.pg', text: 'Egy éve végeztem el a kurzust. Fiatalabb és egészségesebb lettem! Megszűnt a magas vérnyomásom, lefogytam, a járásom is javult.' };
+  const disclaimed = policy.validateRewrite(review, { action: 'rewrite', text: 'Egyéni vásárlói beszámoló, nem klinikai bizonyíték. Fiatalabb lettem, megszűnt a magas vérnyomásom.' });
+  assert.ok(disclaimed.reasons.includes('added-disclaimer'));
+  assert.equal(policy.validateRewrite(review, { action: 'rewrite', text: 'Egy éve végeztem el a kurzust: fiatalabb lettem, megszűnt a magas vérnyomásom, lefogytam.' }).ok, true);
+});
+
+test('copy moved from a neighbour is caught with whole-page neighbours, even for a subset of fragments', () => {
+  const sec = 'index.html::0';
+  const page = [
+    { gid: 's57', sectionId: sec, text: 'Most pedig a költségekről...' },
+    { gid: 's58', sectionId: sec, text: 'Sajnos, a Cardiotensive ára jelentős hátrány, mivel meglehetősen magas és nehezen nyerhető ki.' },
+    { gid: 's59', sectionId: sec, text: 'Azonban a fent említett program keretében a magyar lakosok számára támogatott áron elérhető.' },
+  ];
+  const neighboursOf = (gid) => {
+    const i = page.findIndex(u => u.gid === gid);
+    return { own: [page[i].text], neighbours: [page[i - 1], page[i + 1]].filter(Boolean).map(n => ({ gid: n.gid, texts: [n.text], omitted: false })) };
+  };
+  // Only s58 is sent (a tightening round), with its text already shortened.
+  const subset = [{ ...page[1], kind: 'text', ctx: 'p', scope: 'html>body>p', text: 'A Cardiotensive ára magas, mert nehezen nyerhető ki.' }];
+  const result = policy.applyValidatedRewrites(subset, [{ id: 's58', action: 'rewrite', text: 'A program magyar lakosoknak támogatott áron kínálja.' }], { neighboursOf });
+  assert.ok(result.failures.some(f => f.id === 's58' && f.reasons.includes('moved-from-neighbour')));
+});
+
+test('a shortening may not soften a claim with a hedge the source did not have', () => {
+  const { addsHedge } = policy;
+  assert.equal(addsHedge('A mirigy egészségének helyreállítása után visszatér a potencia.', 'A mirigy helyreállításával a potencia visszatérhet.'), true);
+  assert.equal(addsHedge('Суставы восстанавливаются за месяц.', 'Суставы могут восстановиться за месяц.'), true);
+  assert.equal(addsHedge('Joints recover in a month.', 'Joints may recover in a month.'), true);
+  // Same certainty, shorter wording: fine.
+  assert.equal(addsHedge('A mirigy egészségének helyreállítása után visszatér a potencia.', 'Helyreállítás után visszatér a potencia.'), false);
+  assert.equal(addsHedge('Суставы могут восстановиться за месяц.', 'Суставы могут восстановиться.'), false);
+  // A Hungarian word that merely ends in -hat is not a hedge.
+  assert.equal(addsHedge('Ez a termék hat hónapig tart.', 'A termék hat hónapig tart.'), false);
+  // "Up to" turns a stated result into a ceiling (job irj3_EDrZOEi).
+  assert.equal(addsHedge('Amikor egy idős ember szó szerint egy hónap alatt 10 évvel fiatalodik, az lenyűgöző.', 'Ha egy idős ember akár egy hónap alatt 10 évvel fiatalodik, az lenyűgöző.'), true);
+  assert.equal(addsHedge('You lose 10 kg in a month.', 'You lose up to 10 kg in a month.'), true);
+  assert.equal(addsHedge('Akár 10 évvel is fiatalabbnak érzi magát.', 'Akár 10 évvel fiatalabbnak érzi magát.'), false, 'kept from the source');
+});
+
+test('an equivalent modal is not a softened claim (Hungarian képes -> -het)', () => {
+  assert.equal(policy.addsHedge('Egyedül képes helyettesíteni száz különböző gyógyszert!', 'Száz gyógyszert helyettesíthet!'), false);
 });

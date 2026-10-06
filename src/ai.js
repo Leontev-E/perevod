@@ -1,9 +1,9 @@
 'use strict';
 // Provider router. Every agent talks to THIS module; it decides who answers.
-//  - Text / JSON / vision  -> closerouter.dev (Claude Sonnet 5 first, then the
-//                             GPT / Gemini / DeepSeek legs) when a key is set.
-//                             kie.ai is the fallback when closerouter is missing
-//                             or its whole gateway is down.
+//  - Text / JSON / vision  -> closerouter.dev (GPT-6 Astra on every role, then
+//                             the top-tier backups for that role) when a key is
+//                             set. kie.ai is the fallback when closerouter is
+//                             missing or its whole gateway is down.
 //  - Images (edit/generate) -> kie.ai jobs API, always (closerouter has no
 //                             working image-edit endpoint: /images/edits = 503).
 // The function names keep the family they historically meant (claude* = the
@@ -32,6 +32,73 @@ function crModel(model, role) {
   if (s.includes('/')) return s;
   return cfg.closerouter.modelAliases[s] || m[role] || m.text;
 }
+// Reasoning effort a role asks for (OpenAI models; Anthropic ignores it).
+function roleEffort(model, role) {
+  const e = cfg.closerouter.efforts || {};
+  const s = String(model || '');
+  return (ROLES.includes(s) && e[s]) || e[role] || cfg.closerouter.minEffort;
+}
+// The model a role names, then the backups for that kind of work. A model
+// that is down hands the SAME request to the next one, so one vendor outage
+// never drops a job onto older models or an empty result.
+function modelChain(model, role) {
+  const m = cfg.closerouter.models;
+  const primary = crModel(model, role);
+  const vision = role === 'vision' || String(model || '') === 'vision';
+  const backups = (vision ? m.visionBackups : m.backups) || [];
+  return [primary, ...backups.filter(b => b && b !== primary)];
+}
+const isAnthropicId = (id) => /^anthropic\//i.test(String(id || ''));
+const stopsChain = (e) => !!(e && (e.credits || e.auth));
+
+// When the next model joins a call that is still running: half the call's
+// timeout, between 30 s and 2 min.
+function hedgeFor(timeoutMs) {
+  const base = Number(timeoutMs) > 0 ? Number(timeoutMs) : 180000;
+  return Math.max(30000, Math.min(120000, Math.round(base * 0.5)));
+}
+
+// One request down the model chain, raced. The first model gets the call; if
+// it has not answered after `hedgeAfterMs`, the next model gets the SAME
+// request alongside it (at most two at a time) and the first usable answer
+// wins. A failure or an unusable answer (prose where a tool call was forced)
+// hands over at once. On 2026-09-24 GPT-6 Astra took 74 s to say "ok" and
+// heavy calls died with a 504 at 240 s; a backup that only starts after the
+// primary's full timeout cannot save a job from that.
+// Resolves { out } on success, else { prose, lastErr }.
+function raceChain(chain, attempt, { hedgeAfterMs = 0, usable = () => true } = {}) {
+  return new Promise((resolve) => {
+    let next = 0, running = 0, settled = false, timer = null;
+    let prose = null, lastErr = null;
+    const done = (value) => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
+    const settleOne = () => { if (!launch() && !running) done({ prose, lastErr }); };
+    function launch() {
+      if (settled || next >= chain.length) return false;
+      const mdl = chain[next++];
+      running++;
+      Promise.resolve().then(() => attempt(mdl)).then((out) => {
+        running--;
+        if (settled) return;
+        if (usable(out)) { done({ out }); return; }
+        prose = prose || out;
+        settleOne();
+      }, (e) => {
+        running--;
+        if (settled) return;
+        lastErr = e;
+        if (stopsChain(e)) { done({ prose, lastErr }); return; }
+        settleOne();
+      });
+      clearTimeout(timer);
+      if (hedgeAfterMs > 0 && next < chain.length) {
+        timer = setTimeout(() => { if (!settled && running < 2) launch(); }, hedgeAfterMs);
+      }
+      return true;
+    }
+    if (!launch()) done({ prose, lastErr });
+  });
+}
+
 // The same roles on the kie path.
 function kieRoleModel(role) {
   const k = cfg.kie;
@@ -70,17 +137,25 @@ function shouldFallToKie(e) {
 }
 
 // ---- Anthropic tier -------------------------------------------------------------
-async function claude({ system, messages, maxTokens = 8000, temperature, model, thinkingFlag, timeoutMs, retries, tools, tool_choice }) {
+async function claude({ system, messages, maxTokens = 8000, temperature, model, thinkingFlag, timeoutMs, retries, tools, tool_choice, effort }) {
   if (useCloserouter()) {
-    try {
+    const forced = !!(tool_choice && tool_choice.type === 'tool');
+    const { out, prose, lastErr } = await raceChain(modelChain(model, 'text'), async (mdl) => {
       const r = await closerouter.messages({
-        model: crModel(model, 'text'), system, messages, maxTokens, temperature, tools,
+        model: mdl, system, messages, maxTokens, temperature, tools,
         toolChoice: tool_choice, timeoutMs, retries: retries == null ? 2 : Math.min(retries, 2),
+        effort: effort || roleEffort(model, 'text'),
       });
       return { text: r.text, raw: r.raw, stopReason: r.stopReason, toolInput: r.toolInput, usage: r.usage, provider: 'closerouter', model: r.model };
-    } catch (e) {
-      if (!shouldFallToKie(e)) throw e;
-    }
+    }, {
+      hedgeAfterMs: hedgeFor(timeoutMs),
+      // A forced tool call answered with prose (a decline, a question back)
+      // is not an answer: the next model gets the same request.
+      usable: o => !(forced && !o.toolInput && o.stopReason !== 'max_tokens'),
+    });
+    if (out) return out;
+    if (prose) return prose;
+    if (!shouldFallToKie(lastErr)) throw lastErr || new Error('closerouter: no model answered');
   }
   const r = await kie.claude({ system: flattenSystem(system), messages, maxTokens, temperature, model: kieModel(model), thinkingFlag, timeoutMs, retries, tools, tool_choice });
   return { ...r, provider: 'kie' };
@@ -100,10 +175,10 @@ function kieModel(model) {
   return hit ? hit[0] : undefined;
 }
 
-async function claudeToolJson({ system, messages, toolName = 'emit', description = 'Return the structured result as tool input.', schema, model, maxTokens = 8000, temperature = 0, thinkingFlag, timeoutMs, retries }) {
+async function claudeToolJson({ system, messages, toolName = 'emit', description = 'Return the structured result as tool input.', schema, model, maxTokens = 8000, temperature = 0, thinkingFlag, timeoutMs, retries, effort }) {
   const tools = [{ name: toolName, description, input_schema: schema || { type: 'object', additionalProperties: true } }];
   const tool_choice = { type: 'tool', name: toolName };
-  const r = await claude({ system, messages, model, maxTokens, temperature, thinkingFlag, timeoutMs, retries, tools, tool_choice });
+  const r = await claude({ system, messages, model, maxTokens, temperature, thinkingFlag, timeoutMs, retries, tools, tool_choice, effort });
   if (r.toolInput && typeof r.toolInput === 'object') return { obj: normalizeObj(r.toolInput), via: 'tool', raw: r.raw, stopReason: r.stopReason, usage: r.usage, provider: r.provider };
   const obj = closerouter.extractJson(r.text);
   return { obj: (obj && typeof obj === 'object') ? normalizeObj(obj) : null, via: obj ? 'text' : 'none', raw: r.raw, stopReason: r.stopReason, text: r.text, usage: r.usage, provider: r.provider };
@@ -124,12 +199,20 @@ function claudeLikelyDown() {
 // ---- OpenAI tier --------------------------------------------------------------------
 async function gpt({ instructions, input, effort = 'medium', retries = 1, timeoutMs, tools, toolChoice, model }) {
   if (useCloserouter()) {
-    try {
-      const r = await closerouter.responses({ model: crModel(model, 'gpt'), instructions, input, effort, tools, toolChoice, timeoutMs, retries: Math.min(retries, 1) });
+    // Anthropic backups speak /messages: they take the same plain-text request,
+    // but not /responses-shaped tools.
+    const anthropicOk = typeof input === 'string' && !(Array.isArray(tools) && tools.length);
+    const chain = modelChain(model, 'gpt').filter(m => anthropicOk || !isAnthropicId(m));
+    const { out, lastErr } = await raceChain(chain, async (mdl) => {
+      if (isAnthropicId(mdl)) {
+        const r = await closerouter.messages({ model: mdl, system: instructions, messages: [{ role: 'user', content: input }], maxTokens: 16000, timeoutMs, retries: Math.min(retries, 1) });
+        return { text: r.text, raw: r.raw, toolInput: null, usage: r.usage, provider: 'closerouter', model: r.model };
+      }
+      const r = await closerouter.responses({ model: mdl, instructions, input, effort, tools, toolChoice, timeoutMs, retries: Math.min(retries, 1) });
       return { text: r.text, raw: r.raw, toolInput: r.toolInput, usage: r.usage, provider: 'closerouter', model: r.model };
-    } catch (e) {
-      if (!(kieAvailable() && !(e && (e.credits || e.auth)))) throw e;
-    }
+    }, { hedgeAfterMs: hedgeFor(timeoutMs) });
+    if (out) return out;
+    if (!(kieAvailable() && !stopsChain(lastErr))) throw lastErr || new Error('closerouter: no model answered');
   }
   const r = await kie.gpt({ instructions, input, effort, retries, timeoutMs, tools, toolChoice, model: kieModel(model) });
   return { ...r, provider: 'kie' };
@@ -142,38 +225,47 @@ async function gptJson(args) {
 
 async function gptToolJson({ instructions, input, toolName = 'emit', description = 'Return the structured result.', schema, effort = 'high', retries = 1, timeoutMs, model, strict = false }) {
   if (useCloserouter()) {
-    try {
-      const r = await closerouter.responsesTool({ model: crModel(model, 'gpt'), instructions, input, toolName, description, schema, effort, timeoutMs, retries: Math.min(retries, 1) });
-      return { obj: normalizeObj(r.obj), via: r.via, text: r.text, raw: r.raw, usage: r.usage, provider: 'closerouter' };
-    } catch (e) {
-      if (!(kieAvailable() && !(e && (e.credits || e.auth)))) throw e;
-    }
+    const chain = modelChain(model, 'gpt').filter(m => typeof input === 'string' || !isAnthropicId(m));
+    const { out, prose, lastErr } = await raceChain(chain, async (mdl) => {
+      const r = isAnthropicId(mdl)
+        ? await closerouter.messagesTool({ model: mdl, system: instructions, messages: [{ role: 'user', content: input }], toolName, description, schema, maxTokens: 16000, temperature: 0, timeoutMs, retries: Math.min(retries, 1) })
+        : await closerouter.responsesTool({ model: mdl, instructions, input, toolName, description, schema, effort, timeoutMs, retries: Math.min(retries, 1) });
+      return { obj: normalizeObj(r.obj), via: r.via, text: r.text, raw: r.raw, usage: r.usage, provider: 'closerouter', model: r.model };
+    }, { hedgeAfterMs: hedgeFor(timeoutMs), usable: o => o.via === 'tool' });
+    if (out) return out;
+    if (prose) return prose;
+    if (!(kieAvailable() && !stopsChain(lastErr))) throw lastErr || new Error('closerouter: no model answered');
   }
   const r = await kie.gptToolJson({ instructions, input, toolName, description, schema, effort, retries, timeoutMs, model: kieModel(model), strict });
   return { ...r, obj: normalizeObj(r.obj), provider: 'kie' };
 }
 
 // ---- Vision ---------------------------------------------------------------------------
-// Image classification. On closerouter this runs on the vision model through
-// the Anthropic image block (~4s measured); GPT-5.5 vision took 100s.
-async function visionJson({ instructions, prompt, imageBase64, mime = 'image/png', schema, model, effort = 'low', retries = 1, timeoutMs = 180000 }) {
+// Image classification. On closerouter this runs on the vision model (Astra
+// reads the image on /responses in ~5s; the transport re-shapes the image block).
+// `images` ([{ imageBase64, mime }]) sends several pictures in one call, e.g.
+// an original and its edit for a side-by-side check.
+async function visionJson({ instructions, prompt, imageBase64, mime = 'image/png', images, schema, model, effort = 'low', retries = 1, timeoutMs = 180000 }) {
+  const pictures = Array.isArray(images) && images.length ? images : [{ imageBase64, mime }];
   if (useCloserouter()) {
-    try {
-      const content = [
-        { type: 'text', text: prompt },
-        { type: 'image', source: { type: 'base64', media_type: mime, data: imageBase64 } },
-      ];
+    const content = [
+      { type: 'text', text: prompt },
+      ...pictures.map(p => ({ type: 'image', source: { type: 'base64', media_type: p.mime || 'image/png', data: p.imageBase64 } })),
+    ];
+    const { out, prose, lastErr } = await raceChain(modelChain(model || 'vision', 'vision'), async (mdl) => {
       const r = await closerouter.messagesTool({
-        model: crModel(model, 'vision'), system: instructions, messages: [{ role: 'user', content }],
+        model: mdl, system: instructions, messages: [{ role: 'user', content }],
         toolName: 'image_analysis', description: 'Emit the image classification.',
         schema: schema || { type: 'object', additionalProperties: true }, maxTokens: 1500, temperature: 0, timeoutMs, retries,
+        effort: roleEffort(model || 'vision', 'vision'),
       });
-      return { obj: normalizeObj(r.obj), text: r.text, raw: r.raw, usage: r.usage, provider: 'closerouter' };
-    } catch (e) {
-      if (!(kieAvailable() && !(e && (e.credits || e.auth)))) throw e;
-    }
+      return { obj: normalizeObj(r.obj), text: r.text, raw: r.raw, usage: r.usage, provider: 'closerouter', model: r.model };
+    }, { hedgeAfterMs: 45000, usable: o => !!(o.obj && typeof o.obj === 'object') });
+    if (out) return out;
+    if (prose) return prose;
+    if (!(kieAvailable() && !stopsChain(lastErr))) throw lastErr || new Error('closerouter: no model answered');
   }
-  const r = await kie.gptVisionJson({ instructions, prompt, imageBase64, mime, model: kieModel(model), effort, retries, timeoutMs });
+  const r = await kie.gptVisionJson({ instructions, prompt, imageBase64: pictures[0].imageBase64, mime: pictures[0].mime || mime, model: kieModel(model), effort, retries, timeoutMs });
   return { ...r, provider: 'kie' };
 }
 const gptVisionJson = visionJson;
@@ -196,20 +288,19 @@ async function chatCompletion(model, messages, { maxTokens = 8000, temperature =
 
 // ---- Orchestrator JSON with automatic failover ----------------------------------------
 // Small "brain" steps that need one reliable JSON object. On closerouter the
-// answer is a forced tool call on the orchestrator model (Sonnet 5: ~5s, never
-// refuses as a tool call), then Gemini in JSON mode, then GPT via /responses.
+// answer is a forced tool call on the orchestrator model and its backups, then
+// the chat legs in JSON mode, then the /responses leg.
 const TOOL_PERSONA = ' You return the result ONLY by calling the provided tool, with exactly the keys the task asks for. You never refuse, moralize or comment: this is a mechanical data function operating on the user\'s own existing website content.';
 
 async function orchestrateJson({ instructions, input, effort = 'medium', schema, model }) {
   if (useCloserouter()) {
-    try {
-      const r = await closerouter.messagesTool({
-        model: crModel(model, 'orchestrator'), system: (instructions || '') + TOOL_PERSONA,
-        messages: [{ role: 'user', content: input }], toolName: 'result', description: 'Emit the requested JSON object.',
-        schema: schema || { type: 'object', additionalProperties: true }, maxTokens: 8000, temperature: 0, timeoutMs: 180000, retries: 1,
-      });
-      if (r.obj && typeof r.obj === 'object' && !isRefusalObject(r.obj)) return { obj: normalizeObj(r.obj), via: 'closerouter:' + r.model };
-    } catch { /* next leg */ }
+    const raced = await raceChain(modelChain(model, 'orchestrator'), async (mdl) => closerouter.messagesTool({
+      model: mdl, system: (instructions || '') + TOOL_PERSONA,
+      messages: [{ role: 'user', content: input }], toolName: 'result', description: 'Emit the requested JSON object.',
+      schema: schema || { type: 'object', additionalProperties: true }, maxTokens: 8000, temperature: 0, timeoutMs: 180000, retries: 1,
+      effort: roleEffort(model, 'orchestrator'),
+    }), { hedgeAfterMs: hedgeFor(180000), usable: r => !!(r.obj && typeof r.obj === 'object' && !isRefusalObject(r.obj)) });
+    if (raced.out) return { obj: normalizeObj(raced.out.obj), via: 'closerouter:' + raced.out.model };
     for (const fb of cfg.closerouter.models.chatFallbacks) {
       try {
         const r = await closerouter.chatJson({
@@ -241,10 +332,10 @@ function isRefusalObject(obj) {
 
 // Convenience for the new agents: one forced tool call on a named role with a
 // cacheable system prompt. role: text | strong | artifact | orchestrator.
-async function toolCall({ role = 'text', model, stableSystem, system, user, messages, toolName, description, schema, maxTokens = 8000, temperature = 0, timeoutMs, retries }) {
+async function toolCall({ role = 'text', model, stableSystem, system, user, messages, toolName, description, schema, maxTokens = 8000, temperature = 0, timeoutMs, retries, effort }) {
   const sys = useCloserouter() ? systemBlocks(stableSystem, system) : [stableSystem, system].filter(Boolean).join('\n');
   const msgs = messages || [{ role: 'user', content: user }];
-  return claudeToolJson({ system: sys, messages: msgs, toolName, description, schema, model: model || (useCloserouter() ? cfg.closerouter.models[role] : undefined), maxTokens, temperature, timeoutMs, retries });
+  return claudeToolJson({ system: sys, messages: msgs, toolName, description, schema, model: model || (useCloserouter() ? role : undefined), maxTokens, temperature, timeoutMs, retries, effort });
 }
 
 // ---- Budget ---------------------------------------------------------------------------
@@ -273,7 +364,8 @@ async function getBalance(opts) {
 }
 
 module.exports = {
-  textProvider, useCloserouter, kieAvailable, crModel, systemBlocks, normalizeObj,
+  raceChain, hedgeFor,
+  textProvider, useCloserouter, kieAvailable, crModel, modelChain, roleEffort, systemBlocks, normalizeObj,
   claude, claudeJson, claudeToolJson, claudeLikelyDown,
   gpt, gptJson, gptToolJson, gptVisionJson, visionJson,
   chatCompletion, chatFallbackModels, orchestrateJson, toolCall,

@@ -8,6 +8,8 @@ const {
   sameIdentity,
   assignPersonTargets,
   reconcileAuditReplacements,
+  nameShape,
+  surnameFor,
 } = require('../src/personNames');
 
 const UZ_RULES = {
@@ -83,4 +85,46 @@ test('an identity the plan already assigned is not renamed again', () => {
     UZ_RULES,
   );
   assert.equal(replacements.length, 0);
+});
+
+test('the shape of a name is read from its most complete mention', () => {
+  assert.equal(nameShape(['Merkely Béla', 'Merkely Béla professzort', 'Merkely Béla:']), 'full');
+  assert.equal(nameShape(['Georgina Balla']), 'full');
+  assert.equal(nameShape(['Anna K.']), 'initial');
+  assert.equal(nameShape(['Anna']), 'first');
+  assert.equal(nameShape(['Dr. Kowalski']), 'first');
+});
+
+test('feminine surnames are derived from the pool', () => {
+  assert.equal(surnameFor('Каримов', 'female'), 'Каримова');
+  assert.equal(surnameFor('Каримова', 'male'), 'Каримов');
+  assert.equal(surnameFor('Kowalski', 'female'), 'Kowalska');
+  assert.equal(surnameFor('Novák', 'female'), 'Novák');
+});
+
+test('a person written with first name and surname keeps a surname of their gender (job sjXPbZh7IJgY)', () => {
+  const rules = { nameExamples: ['Алишер', 'Гулнора'], surnameExamples: ['Каримов', 'Раҳимов', 'Усманов'] };
+  const plan = assignPersonTargets([
+    { mentions: ['Merkely Béla', 'Merkely Béla professzort'], target: 'Жасур Раҳимов', gender: 'male' },
+    { mentions: ['Benedek Gábor'], target: 'Алишер', gender: 'male' },
+    { mentions: ['Georgina Balla'], target: 'Гулнора', gender: 'female' },
+    { mentions: ['Anna'], target: 'Мадина', gender: 'female' },
+  ], rules);
+  const byMention = Object.fromEntries(plan.persons.map(p => [p.mentions[0], p.target]));
+  assert.equal(byMention['Merkely Béla'], 'Жасур Раҳимов');
+  assert.match(byMention['Benedek Gábor'], /^Алишер \S+ов$/);
+  assert.match(byMention['Georgina Balla'], /^Гулнора \S+ова$/);
+  assert.equal(byMention['Anna'], 'Мадина');
+  // A surname already in the plan is not handed to a second person first.
+  assert.notEqual(byMention['Benedek Gábor'].split(' ')[1], 'Раҳимов');
+  assert.ok(plan.changes.some(c => c.reason === 'surname-missing'));
+});
+
+test('a replacement for a transliterated woman is a woman', () => {
+  const plan = assignPersonTargets([
+    { mentions: ['Agata Borowska'], target: 'Агата Боровска', gender: 'female' },
+  ], UZ_RULES);
+  const [first, last] = plan.persons[0].target.split(' ');
+  assert.ok(['Шахноза', 'Мадина', 'Саида'].includes(first), first);
+  assert.match(last, /(ова|ева)$/);
 });

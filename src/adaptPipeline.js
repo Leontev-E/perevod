@@ -1,8 +1,9 @@
 'use strict';
 // "Adapt the offer" — the third service. The landing keeps its own language,
-// its length, its prices, its forms and its layout; what changes is what the
-// offer IS: its vertical (joints -> hypertension) and/or its physical form
-// (cream -> capsules). Nothing is translated and nothing is shortened.
+// its length, its prices, its forms and its layout; what changes is the offer
+// itself: its name, its product photos, its vertical (joints -> hypertension)
+// and/or its physical form (cream -> capsules). Nothing is translated and
+// nothing is shortened.
 //
 // It reuses the machinery the translator already owns, pointed at the page's
 // OWN language: the vertical brief + rewriter, and the form-factor artifact +
@@ -10,8 +11,6 @@
 // product the page is about, since no buyer form supplies that here.
 const fs = require('fs');
 const path = require('path');
-const pLimit = require('p-limit');
-const cfg = require('./config');
 const jobsStore = require('./jobs');
 const { extractZip, zipDir } = require('./util/ziputil');
 const files = require('./util/files');
@@ -23,8 +22,7 @@ const ai = require('./ai');
 const controller = require('./agents/controller');
 const verticalAgent = require('./agents/verticalAgent');
 const imageAgent = require('./agents/imageAgent');
-const { shouldSynthesizeFormPackage } = require('./imageFormPolicy');
-const { verticalEnabled, scanVerticalResidue, enforceVerticalSignoff } = require('./vertical');
+const { verticalEnabled, scanVerticalResidue, enforceVerticalSignoff, renameOffer, scanOfferNameResidue } = require('./vertical');
 const {
   resolveFormFactorConsistency, verifyRawFormFactorFiles, mergePostflightFormReport,
   enforceFormFactorSignoff,
@@ -162,113 +160,73 @@ function applyFile(pf, map, backupDir) {
 }
 
 // ---- images ---------------------------------------------------------------------
-// Only images the site actually references, grouped by name so a .webp variant
-// never keeps showing what its .png sibling no longer shows.
-const REF_EXTS = new Set(['.html', '.htm', '.php', '.phtml', '.js', '.mjs', '.json', '.css']);
-function referenceBlob(all) {
-  let blob = '';
-  for (const f of all) {
-    if (!REF_EXTS.has(path.extname(f.relpath).toLowerCase())) continue;
-    try { blob += '\n' + fs.readFileSync(f.abspath, 'latin1'); } catch { /* skip */ }
-    if (blob.length > 8 * 1024 * 1024) break;
-  }
-  return blob;
-}
-function isReferenced(relpath, blob) {
-  return blob.includes(path.basename(relpath)) || blob.includes(relpath.split(path.sep).join('/'));
-}
-
-function groupImages(imageFiles) {
-  const groups = new Map();
-  for (const f of imageFiles) {
-    const ext = path.extname(f.relpath).toLowerCase();
-    const key = f.relpath.slice(0, -ext.length);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push({ ...f, ext });
-  }
-  const order = { '.png': 0, '.jpg': 1, '.jpeg': 1, '.webp': 2 };
-  return [...groups.values()].map(g => g.sort((a, b) => (order[a.ext] ?? 9) - (order[b.ext] ?? 9)));
-}
-
-async function adaptImages(id, siteRoot, params, brief, report, backupDir) {
+// The translator's image stage, shared: the new offer's photo replaces the
+// product shots and is composited into review and lifestyle photos, every edit
+// is checked against its original (faces, scene, lettering) and a failed one
+// ships the original. In an "adapt" job nothing is translated: lettering is
+// rewritten only where it names the old offer. Only images the site actually
+// references are looked at.
+async function adaptImages(id, siteRoot, params, brief, report, backupDir, offerPhotos) {
+  const shared = require('./pipeline');
   const all = files.walkFiles(siteRoot);
   const candidates = all.filter(f => !files.isExcludedFile(f.relpath) && files.isEditableRaster(f.relpath));
-  if (!candidates.length) { log(id, 'progress', 'Картинок в архиве нет.'); return; }
-  const blob = referenceBlob(all);
-  const referenced = candidates.filter(f => isReferenced(f.relpath, blob));
-  const groups = groupImages(referenced.length ? referenced : candidates);
-  log(id, 'step', `Смотрим картинки (${groups.length}) и адаптируем те, что про старый оффер…`);
+  if (!candidates.length) {
+    log(id, 'progress', 'Картинок в архиве нет.');
+    report.imagesSummary = { total: 0, analyzed: 0, edited: 0, replaced: 0, left: 0, skipped: 0 };
+    return { unverified: [] };
+  }
+  const blob = shared.buildReferenceBlob(all);
+  const referenced = candidates.filter(f => shared.isReferenced(f.relpath, blob));
+  const todo = referenced.length ? referenced : candidates;
+  const reviewImages = shared.collectReviewImages(all, siteRoot);
+  log(id, 'step', offerPhotos.length
+    ? `Смотрим картинки (${todo.length}): товар меняем на фото нового оффера, остальное адаптируем…`
+    : `Смотрим картинки (${todo.length}) и адаптируем те, что про старый оффер…`);
+  const result = await shared.processImages(id, todo, siteRoot, backupDir, params, brief, report, offerPhotos, reviewImages);
+  const c = result.counts || {};
+  report.imagesSummary = {
+    total: c.total || 0, analyzed: c.analyzed || 0,
+    edited: (c.edited || 0) + (c.replaced || 0), replaced: c.replaced || 0,
+    left: c.left || 0, skipped: c.skipped || 0,
+  };
+  return result;
+}
 
-  const limit = pLimit(cfg.imageConcurrency);
-  let analyzed = 0, edited = 0, left = 0, skipped = 0;
-  await Promise.all(groups.map(group => limit(async () => {
-    const primary = group[0];
-    if (edited >= cfg.maxImages) { skipped++; return; }
-    let buf;
-    try { buf = fs.readFileSync(primary.abspath); } catch { return; }
-    const mime = imageAgent.mimeForExt(primary.ext);
-    let dims;
-    try { dims = await imageAgent.meta(buf); } catch { dims = { width: 0, height: 0 }; }
-    if (dims.width && dims.height && dims.width < 64 && dims.height < 64) { skipped++; return; }
-
-    const rec = { relpath: primary.relpath, changed: false };
-    let analysis;
-    try { analysis = await imageAgent.analyzeImage(buf, mime, params, brief); analyzed++; }
-    catch (error) {
-      log(id, 'warn', `Анализ ${primary.relpath}: ${error.message}`);
-      rec.kind = 'analysis-failed';
-      report.images.push(rec);
-      return;
-    }
-    rec.category = analysis.category;
-    rec.subject = analysis.subject || '';
-    const redrawForTopic = imageAgent.shouldRedrawForTopic(analysis, params, brief);
-    const synthesizeFormPackage = shouldSynthesizeFormPackage(false, params, analysis, false);
-    const hasWords = (analysis.textItems || []).some(t => /\p{L}{2,}/u.test(String(t)));
-    // Nothing about this picture belongs to the offer: an icon, a badge, a
-    // payment logo, a decorative background.
-    if (!(redrawForTopic || synthesizeFormPackage || hasWords || analysis.brandOnImage)) {
-      left++; rec.kind = 'left'; report.images.push(rec); return;
-    }
-    try {
-      const res = await imageAgent.editImage(buf, path.basename(primary.relpath), mime, analysis, params, brief,
-        { redrawForTopic, synthesizeFormPackage });
-      if (res.unchanged) { left++; rec.kind = 'left-unchanged'; report.images.push(rec); return; }
-      backupOriginal(primary, backupDir);
-      fs.writeFileSync(primary.abspath, res.buffer);
-      for (const sibling of group.slice(1)) {
-        try {
-          backupOriginal(sibling, backupDir);
-          fs.writeFileSync(sibling.abspath, await imageAgent.reencode(res.buffer, sibling.ext, res.dims));
-        } catch (error) { log(id, 'warn', `Вариант ${sibling.relpath}: ${error.message}`); }
-      }
-      rec.changed = true;
-      rec.kind = redrawForTopic ? 'topic-redrawn' : (synthesizeFormPackage ? 'form-package' : 'edited');
-      rec.via = res.via;
-      rec.preview = `/preview/${id}/${primary.relpath}`;
-      rec.original = `/original/${id}/${primary.relpath}`;
-      edited++;
-      log(id, 'image', `✓ ${primary.relpath}: ${rec.kind === 'topic-redrawn' ? 'перерисована под новую вертикаль' : (rec.kind === 'form-package' ? 'упаковка под новый форм-фактор' : 'текст на картинке')} (${res.via})`);
-    } catch (error) {
-      log(id, 'warn', `Правка ${primary.relpath}: ${error.message}`);
-      rec.reason = error.message;
-    }
-    report.images.push(rec);
-  })));
-  report.imagesSummary = { total: groups.length, analyzed, edited, left, skipped };
-  log(id, 'progress', `Картинки: проанализировано ${analyzed}, изменено ${edited}, оставлено как есть ${left}${skipped ? ', пропущено ' + skipped : ''}.`);
+// Sign-off for a new product name: the old one must be gone from the copy.
+function enforceRenameSignoff(signoff, rename) {
+  if (!rename) return signoff;
+  const out = { ...(signoff || { verdict: 'ok', message: '' }) };
+  let line = '';
+  if (!rename.from || !rename.from.length) line = `Название: старое название оффера на странице не найдено, проверьте, что «${rename.to}» стоит везде.`;
+  else if (rename.residue) line = `Название: старое название осталось в ${rename.residue} фрагм. (${(rename.residueItems || []).slice(0, 3).map(r => '«' + r.found + '»').join(', ')}).`;
+  if (!line) return out;
+  out.verdict = 'review';
+  out.message = out.message ? `${out.message} ${line}` : line;
+  return out;
 }
 
 function evaluateSignoff({ report, render }) {
   const reasons = [];
+  // Only new photos asked for: the copy stays as it is by design.
+  const textRequested = report.textChangeRequested !== false;
+  const imagesChanged = (report.images || []).filter(i => i.changed).length;
   if (report.files.some(f => f.rolledBack)) reasons.push('часть файлов откачена защитой вёрстки');
-  if (!report.changedUnits) reasons.push('ни один фрагмент не изменён — проверьте параметры');
+  if (textRequested && !report.changedUnits) reasons.push('ни один фрагмент не изменён, проверьте параметры');
+  if (!textRequested && !imagesChanged) reasons.push('ни одна картинка не заменена, проверьте фото оффера и превью');
   if (!render || render.verdict === 'regression') reasons.push('проверка сайта в браузере не пройдена');
   const verdict = reasons.length ? 'review' : 'ok';
+  // Say what was actually done: a rename is not "the meaning rewritten".
+  const done = [];
+  if (report.vertical && report.vertical.enabled) done.push('тема переписана');
+  if (report.formFactor && report.formFactor.enabled) done.push('форм-фактор заменён');
+  if (report.rename && report.rename.units) done.push('название заменено');
+  if (report.imagesSummary && report.imagesSummary.replaced) done.push('товар на картинках заменён на фото оффера');
   return {
     verdict,
     message: verdict === 'ok'
-      ? 'Оффер адаптирован: смысл переписан, структура, цены и формы не тронуты.'
+      ? (textRequested
+        ? `Оффер адаптирован: ${done.length ? done.join(', ') : 'смысл переписан'}; структура, цены и формы не тронуты.`
+        : 'Фото нового оффера подставлены: текст, цены, формы и вёрстка не тронуты.')
       : 'Архив собран, но перед запуском нужна проверка: ' + reasons.join('; ') + '.',
   };
 }
@@ -279,7 +237,11 @@ async function runJob(job) {
   const outDir = path.join(dir, 'out');
   const backupDir = path.join(dir, 'originals');
   const params = job.params;
-  const report = { operation: 'adapt', files: [], images: [], changedUnits: 0, vertical: { enabled: false }, formFactor: { enabled: false } };
+  const report = { operation: 'adapt', files: [], images: [], changedUnits: 0, credits: 0, vertical: { enabled: false }, formFactor: { enabled: false } };
+  const newName = String(params.newOfferName || '').trim();
+  report.textChangeRequested = !!(verticalEnabled(params) || String(params.offerForm || '').trim() || newName);
+  // Real photos of the new product, uploaded with the archive.
+  const offerPhotos = require('./pipeline').loadOfferPhotos(path.join(dir, 'offer'));
   let stopHeartbeat = () => {};
 
   try {
@@ -298,6 +260,7 @@ async function runJob(job) {
       else if (imageBudget.ok === false) { withImages = false; log(id, 'warn', `На kie.ai нет кредитов${typeof imageBudget.balance === 'number' ? ' (баланс ' + imageBudget.balance.toFixed(2) + ')' : ''} — картинки останутся как есть.`); }
     }
     report.imagesEnabled = withImages;
+    if (offerPhotos.length && !withImages) log(id, 'warn', `Фото оффера (${offerPhotos.length}) не использованы: картинки сейчас не обрабатываются.`);
 
     fs.mkdirSync(backupDir, { recursive: true });
     log(id, 'step', 'Распаковываем архив и фиксируем защищённые файлы…');
@@ -318,10 +281,17 @@ async function runJob(job) {
     params.language = params.language || context.language || 'the language of the page';
     params.country = params.country || context.country || '';
     params.script = params.script || 'auto';
-    params.offerName = params.offerName || context.offerNames[0] || '';
+    params.offerName = newName || params.offerName || context.offerNames[0] || '';
     report.detected = { language: context.language, country: context.country, offerNames: context.offerNames, productSummary: context.productSummary };
     log(id, 'progress', `Страница: ${context.language || 'язык не определён'}${context.country ? ' / ' + context.country : ''}${context.offerNames.length ? ' · оффер: ' + context.offerNames.join(', ') : ''}`);
     if (context.productSummary) log(id, 'progress', `О чём страница: ${context.productSummary}`);
+    if (newName) {
+      if (context.offerNames.length) log(id, 'progress', `Новое название оффера: ${context.offerNames.join(', ')} → ${newName}`);
+      else log(id, 'warn', `Старое название оффера на странице не найдено: «${newName}» подставится только там, где его впишет смена вертикали.`);
+    }
+    if (offerPhotos.length) {
+      log(id, 'progress', `Фото нового оффера: ${offerPhotos.length}. Первым заменим товар на картинках${newName ? '' : ' (название в тексте не меняется: новое название не указано)'}.`);
+    }
 
     // The working copy of every fragment: rewrites accumulate here and are
     // written to disk once, after both passes agree.
@@ -335,6 +305,10 @@ async function runJob(job) {
       log(id, 'step', `Меняем вертикаль: ${params.verticalFrom || 'текущая тема'} → ${params.verticalTo}…`);
       try { verticalBrief = await verticalAgent.buildVerticalBrief(scan.units.map(u => u.text), params, { offerNames: context.offerNames }); }
       catch { verticalBrief = null; }
+      if (verticalBrief && newName) {
+        verticalBrief.newOfferName = newName;
+        verticalBrief.oldOfferNames = context.offerNames;
+      }
       if (!verticalBrief) {
         report.vertical = { enabled: true, unavailable: true, from: params.verticalFrom, to: params.verticalTo };
         log(id, 'warn', 'Смена вертикали: ИИ-анализ страницы не ответил — тексты не тронуты, архив помечен для проверки.');
@@ -375,6 +349,19 @@ async function runJob(job) {
       }
     }
 
+    // ---- 2.5 new product name ----
+    // Deterministic, every occurrence, identically: after the vertical and
+    // form passes, so a fragment they rewrote is renamed too.
+    if (newName) {
+      const renamed = renameOffer(map, scan.units, context.offerNames, newName);
+      const lower = newName.toLocaleLowerCase();
+      const units = scan.units.filter(u => map[u.gid] !== u.text
+        && String(map[u.gid]).toLocaleLowerCase().includes(lower)
+        && !String(u.text).toLocaleLowerCase().includes(lower)).length;
+      report.rename = { from: renamed.names, to: newName, units, residue: 0, residueItems: [] };
+      if (renamed.names.length) log(id, 'progress', `Название заменено: ${renamed.names.join(', ')} → ${newName} (${units} фрагм.)`);
+    }
+
     report.changedUnits = scan.units.filter(u => map[u.gid] !== u.text).length;
     if (!report.changedUnits) log(id, 'warn', 'Ни один фрагмент не изменился — возможно, запрошенное уже соответствует странице.');
 
@@ -392,8 +379,9 @@ async function runJob(job) {
     }
 
     // ---- 3.5 images ----
+    let imageResult = { unverified: [] };
     if (withImages) {
-      await adaptImages(id, siteRoot, params, brief, report, backupDir);
+      imageResult = await adaptImages(id, siteRoot, params, brief, report, backupDir, offerPhotos);
     } else if (params.adaptImages !== false) {
       log(id, 'progress', 'Картинки не адаптируются (нет ключа или кредитов kie.ai).');
     } else {
@@ -418,6 +406,21 @@ async function runJob(job) {
         report.formFactor.unresolved
           ? `Форм-фактор, финальная проверка: осталось ${report.formFactor.unresolved} совпадений старой формы`
           : 'Форм-фактор, финальная проверка: чисто');
+      if (report.formFactor && report.formFactor.enabled && imageResult.unverified.length) {
+        report.formFactor.imageUnverified = imageResult.unverified.length;
+        report.formFactor.imageUnverifiedItems = imageResult.unverified.slice(0, 100);
+        log(id, 'warn', `Форм-фактор на изображениях: ${imageResult.unverified.length} файлов требуют проверки в превью`);
+      }
+    }
+    if (report.rename && report.rename.from.length) {
+      // What shipped: a file rolled back by the structure gate brings its old
+      // name back, and an inflected name may have been left alone.
+      const residue = scanOfferNameResidue(scan.units.map(u => map[u.gid]), context.offerNames, newName);
+      report.rename.residue = residue.residue;
+      report.rename.residueItems = residue.hits.slice(0, 20).map(h => ({ found: h.found, text: String(map[scan.units[Number(h.gid)].gid] || '').slice(0, 160) }));
+      log(id, residue.residue ? 'warn' : 'progress', residue.residue
+        ? `Название, финальная проверка: старое название осталось в ${residue.residue} фрагм. (${report.rename.residueItems.slice(0, 3).map(r => '«' + r.found + '»').join(', ')})`
+        : 'Название, финальная проверка: старого названия в тексте нет');
     }
 
     // ---- 5. browser + integrity ----
@@ -444,7 +447,9 @@ async function runJob(job) {
       throw new Error(`Защищённые файлы или изображения изменились: ${integrity.failures.map(f => f.relpath).slice(0, 5).join(', ')}`);
     }
     report.integrity = integrity;
-    log(id, 'progress', `Изображения и защищённые файлы сверены по SHA-256: ${integrity.checked}, изменений нет.`);
+    log(id, 'progress', withImages
+      ? `Защищённые файлы сверены по SHA-256: ${integrity.checked}, изменений нет.`
+      : `Изображения и защищённые файлы сверены по SHA-256: ${integrity.checked}, изменений нет.`);
 
     report.totals = {
       textFiles: scan.perFile.length,
@@ -458,6 +463,8 @@ async function runJob(job) {
     let signoff = evaluateSignoff({ report, render: renderVerdict });
     signoff = enforceVerticalSignoff(signoff, report.vertical);
     signoff = enforceFormFactorSignoff(signoff, report.formFactor);
+    signoff = imageAgent.enforceImageSignoff(signoff, report.imageQa);
+    signoff = enforceRenameSignoff(signoff, report.rename);
 
     log(id, 'step', 'Собираем ZIP и превью…');
     const zipPath = path.join(dir, 'result.zip');
@@ -479,4 +486,4 @@ async function runJob(job) {
   }
 }
 
-module.exports = { runJob, scanSite, detectPageContext, applyFile, evaluateSignoff, collectRawTextFiles, adaptImages, groupImages, isReferenced, referenceBlob };
+module.exports = { runJob, scanSite, detectPageContext, applyFile, evaluateSignoff, enforceRenameSignoff, collectRawTextFiles, adaptImages };

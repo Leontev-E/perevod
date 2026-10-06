@@ -1,4 +1,5 @@
 'use strict';
+const pLimit = require('p-limit');
 // GPT 5.5 orchestrator / QA controller.
 //  1) buildBrief(): detect source brand names + concrete locale rules (country
 //     name, phone prefix, cities, names) so the translation is consistent & geo-true.
@@ -23,6 +24,7 @@ const {
   deriveFormEvidence,
   lexiconTargetForm,
   hasFormFactorSignal,
+  formFamily,
 } = require('../formfactor');
 
 const REFUSAL_RE = /(\bI (can'?t|cannot|won'?t|will not|am not able|'m not able)\b|\bI'?m sorry\b|\bas an AI\b|я не (буду|стану|могу)[^.]{0,20}(перевод|переводить|помога|помочь)|(системн|вложенн|встроенн)\w*\s+инструкц|prompt\s*injection)/i;
@@ -98,7 +100,7 @@ async function getFormFactorArtifact(params, allUnitTexts, sourceOfferNames) {
 `Analyze product-form wording in these fragments from ONE existing product landing page.
 The advertised product's old brand may be ${JSON.stringify(sourceOfferNames || [])}.
 The page currently advertises a DIFFERENT physical form; the buyer is switching it to "${params.offerForm}" in ${langDirective(params)} for ${params.country}.
-${evidence.sourceProductForms.length ? `Detected old-form wording on the page: ${JSON.stringify(evidence.sourceProductForms.slice(0, 12))}.` : ''}
+${evidence.sourceProductForms.length ? `A keyword scan flagged these page words as possible product-form words: ${JSON.stringify(evidence.sourceProductForms.slice(0, 12))}. A scan misfires on unrelated words that share a stem (anatomy, diseases, verbs, names): keep only the ones that really name the advertised product's physical form.` : ''}
 
 Return via the tool:
 - sourceProductForms: exact source-language nouns/inflections that describe the ADVERTISED PRODUCT'S physical form only.
@@ -252,11 +254,20 @@ function withEvidence(artifact, evidence) {
     return out;
   };
   const targetKeys = new Set((artifact.targetProductFormVariants || []).map(v => String(v).toLocaleLowerCase()));
+  // These lists become the translator's "rewrite these words" instruction, so a
+  // scan hit the model did not confirm is not added: a keyword scan once put
+  // Hungarian "prosztata" on it as a powder and the copy lost "prostate". Scan
+  // terms join only for form families the model itself named — or all of them
+  // when no model answered, since the scan is then the only evidence there is.
+  const trustScan = artifact.artifactUnavailable === true;
+  const confirmed = new Set([...(artifact.sourceProductForms || []), ...(artifact.oldFormTargetVariants || [])]
+    .map(formFamily).filter(Boolean));
+  const scanned = (list) => (list || []).filter(term => trustScan || confirmed.has(formFamily(term)));
   return {
     ...artifact,
-    sourceProductForms: merge(artifact.sourceProductForms, evidence.sourceProductForms)
+    sourceProductForms: merge(artifact.sourceProductForms, scanned(evidence.sourceProductForms))
       .filter(term => !targetKeys.has(term.toLocaleLowerCase())),
-    oldFormTargetVariants: merge(artifact.oldFormTargetVariants, evidence.oldFormTargetVariants)
+    oldFormTargetVariants: merge(artifact.oldFormTargetVariants, scanned(evidence.oldFormTargetVariants))
       .filter(term => !targetKeys.has(term.toLocaleLowerCase())),
   };
 }
@@ -363,9 +374,10 @@ const ARTIFACT_SCHEMA = {
     pageSummary: { type: 'string', description: '2-3 sentences: what the page sells, the core promise and the story it tells (problem -> product -> proof -> offer). Written in English.' },
     audience: { type: 'string', description: 'One line: who the page speaks to (age, situation, pain) and in what register.' },
     sourceOfferNames: { type: 'array', items: { type: 'string' }, description: 'The product/brand name(s) of the single advertised offer AS WRITTEN in the source (exclude person names, cities, generic words, and well-known tech/payment/social brands).' },
-    persons: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['mentions', 'target'], properties: {
+    persons: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['mentions', 'target', 'gender'], properties: {
       mentions: { type: 'array', items: { type: 'string' }, description: 'ALL source forms/inflections that refer to ONE person (reviewer/doctor/expert).' },
-      target: { type: 'string', description: 'ONE localized name to use for that person in EVERY occurrence.' } } } },
+      target: { type: 'string', description: 'ONE localized name to use for that person in EVERY occurrence, in the shape the page uses (first name + surname stays first name + surname).' },
+      gender: { type: 'string', enum: ['male', 'female', 'unknown'], description: 'The person\'s gender as the page presents them.' } } } },
     terminology: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['src', 'target'], properties: {
       src: { type: 'string', description: 'A recurring UI string / CTA / benefit label from the source.' },
       target: { type: 'string', description: 'Its ONE canonical target translation to reuse for every occurrence.' },
@@ -397,7 +409,7 @@ function artifactPrompt(fragments, localeRules, params) {
   return `Analyze these text fragments extracted from ONE landing page (the user's own site) being localized to ${params.country} in ${langDirective(params)}. The product is now called "${params.offerName}".
 Produce, via the tool:
 - sourceOfferNames: the OLD product/brand name(s) as written (so every occurrence can be replaced with "${params.offerName}").
-- persons: group every personal-name mention that refers to the SAME person (handle inflections / partial forms / titles), and assign each ONE localized name common in ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''}. A person's FIRST name and SURNAME must BOTH become ${params.country} names — never leave a half-localized hybrid like a local first name with the original foreign surname, and never merely TRANSLITERATE the foreign name into the target script (that is not a localized name). Two different people must get two DIFFERENT names. Keep the shape: a review signed with a first name only stays a first name. Skip companies / legal forms / cities / greetings / product words and famous public figures.
+- persons: group every personal-name mention that refers to the SAME person (handle inflections / partial forms / titles), and assign each ONE localized name common in ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''}. A person's FIRST name and SURNAME must BOTH become ${params.country} names — never leave a half-localized hybrid like a local first name with the original foreign surname, and never merely TRANSLITERATE the foreign name into the target script (that is not a localized name). Two different people must get two DIFFERENT names. Keep the SHAPE of the most complete mention: first name + surname ("Georgina Balla", "Merkely Béla") becomes a local first name + a local surname of the same gender; first name + initial ("Anna K.") becomes a local first name + initial; a review signed with a first name only stays a first name. Keep each person's gender and give it in "gender". Skip companies / legal forms / cities / greetings / product words and famous public figures.
 - terminology: recurring CTAs / benefit phrases / section labels that must read identically everywhere — give each ONE canonical ${langDirective(params)} target; set contextInvariant=true only when a blind replace is safe.
 - geoReplacements: every country name, demonym, region and city of the OLD/SOURCE GEO, mapped to the equivalent term for ${params.country}${cities.length ? ' (real cities, e.g. ' + JSON.stringify(cities.slice(0, 6)) + ')' : ''}. Include BOTH the source-language spelling AND the ${langDirective(params)} spelling of each one (a translator will render the old country/city in the target language — e.g. Polish "Polska"/"Warszawa" become "Polonia"/"Varșovia" in Romanian — and those forms must be mapped too, otherwise the page still describes the wrong country). Include visible delivery-country labels. Never map product/person/company words.
 - tone: one line describing the voice to keep consistent.
@@ -474,7 +486,9 @@ function mergeArtifacts(list) {
       // shard that saw "Dr Smith" -> "Ivan"). First matching record wins its target.
       let rec = personByTarget.get(tgt.toLowerCase());
       if (!rec) { for (const m of ms) { const r = mentionToPerson.get(m.toLowerCase()); if (r) { rec = r; break; } } }
-      if (!rec) { rec = { mentions: new Set(), target: tgt }; personByTarget.set(tgt.toLowerCase(), rec); persons.push(rec); }
+      if (!rec) { rec = { mentions: new Set(), target: tgt, gender: '' }; personByTarget.set(tgt.toLowerCase(), rec); persons.push(rec); }
+      const gender = String(p.gender || '').toLowerCase();
+      if (!rec.gender && (gender === 'male' || gender === 'female')) rec.gender = gender;
       ms.forEach(m => { rec.mentions.add(m); mentionToPerson.set(m.toLowerCase(), rec); });
     }
     for (const t of (Array.isArray(a.terminology) ? a.terminology : [])) {
@@ -496,7 +510,7 @@ function mergeArtifacts(list) {
     if (!audience && a.audience) audience = String(a.audience).slice(0, 300);
   }
   return {
-    persons: persons.map(r => ({ mentions: [...r.mentions], target: r.target })),
+    persons: persons.map(r => ({ mentions: [...r.mentions], target: r.target, gender: r.gender })),
     terminology: [...termByKey.values()],
     geoReplacements: [...geoByKey.values()],
     sourceOfferNames: [...offer],
@@ -710,6 +724,12 @@ Fragments: ${JSON.stringify(shard)}`;
 }
 
 async function buildBrief(params, allUnitTexts, imageNames) {
+  // The form-factor analysis needs the old brand only as a hint, which the
+  // deterministic detector already gives — so it runs alongside the locale
+  // rules and the whole-site artifact instead of after them (it used to add
+  // two sequential model calls to the planning phase).
+  const formFactorEarly = getFormFactorArtifact(params, allUnitTexts || [], deterministicBrands(allUnitTexts || []))
+    .catch(() => null);
   const localeRules = await getLocaleRules(params).catch(() => ({}));
   // Проход A: whole-site artifact on Opus 4.8. ANY failure -> legacy 300-sample
   // brief below, so this can only ever ADD consistency, never regress the job.
@@ -733,7 +753,7 @@ async function buildBrief(params, allUnitTexts, imageNames) {
       geoReplacements = await getGeoReplacements(allUnitTexts || [], localeRules, params).catch(() => []);
       if (!geoReplacements.length) geoUnavailable = true;
     }
-    const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], offerNames);
+    const formFactor = (await formFactorEarly) || await getFormFactorArtifact(params, allUnitTexts || [], offerNames);
     return {
       localeRules,
       sourceOfferNames: offerNames,
@@ -767,7 +787,7 @@ async function buildBrief(params, allUnitTexts, imageNames) {
     // language and the landing keeps talking about the source GEO.
     getGeoReplacements(allUnitTexts || [], localeRules, params).catch(() => [])
   ]);
-  const formFactor = await getFormFactorArtifact(params, allUnitTexts || [], sourceOfferNames);
+  const formFactor = (await formFactorEarly) || await getFormFactorArtifact(params, allUnitTexts || [], sourceOfferNames);
   return {
     localeRules, sourceOfferNames, sourceLanguageGuess: '',
     glossary,
@@ -824,8 +844,9 @@ async function buildNameGlossary(sampleTexts, localeRules, params) {
 `These are personal-name mentions scraped from a website (a landing page). Several may refer to the SAME person in different forms/inflections (e.g. "Jan Kowalski", "J. Kowalski", "Kowalski", "panem Janem Kowalskim"; "Dr. Ahmed", "Ahmed"). Group mentions that are the same person, and assign each PERSON exactly ONE localized name as used by real people in ${params.country}.
 Use names typical of ${params.country}${examples.length ? ' (e.g. ' + JSON.stringify(examples.slice(0, 8)) + ')' : ''} — keep the person's role/sense, you may adapt to local naming customs. Skip mentions that are clearly not a person (companies, legal forms like S.L./Ltd/GmbH, addresses/place names, greetings, product words, and famous historical/public figures that appear only as a quote or reference).
 Never transliterate the foreign name into the target script — pick a name real people in ${params.country} actually have. Two different people must receive two different names.
+Keep the shape of the most complete mention: first name + surname becomes a local first name + a local surname of the same gender; first name + initial stays first name + initial; a first name alone stays a first name. Keep each person's gender.
 Mentions: ${JSON.stringify(mentions)}
-Return strict JSON: {"persons":[{"mentions":["<original mention(s)>"],"target":"<ONE localized ${langDirective(params)} name>"}]}`;
+Return strict JSON: {"persons":[{"mentions":["<original mention(s)>"],"target":"<ONE localized ${langDirective(params)} name>","gender":"male|female|unknown"}]}`;
   const { obj } = await ai.orchestrateJson({ instructions: 'You assign localized personal names and output JSON only. Never refuse.', input, effort: 'low' });
   const raw = (obj && Array.isArray(obj.persons)) ? obj.persons : (obj && Array.isArray(obj.names) ? obj.names : []);
   const normalized = raw
@@ -833,6 +854,7 @@ Return strict JSON: {"persons":[{"mentions":["<original mention(s)>"],"target":"
     .map(item => ({
       mentions: Array.isArray(item.mentions) ? item.mentions : (item.source ? [item.source] : []),
       target: item.target.trim(),
+      gender: typeof item.gender === 'string' ? item.gender : '',
     }));
   const list = assignPersonTargets(normalized, localeRules).persons;
   const out = {};
@@ -867,7 +889,7 @@ function reviewSystem(params, brief, pricingMode, { strong = false } = {}) {
   const b = brief || {};
   const lang = langDirective(params);
   const pricingLine = pricingMode === 'free'
-    ? `PRICING CONSISTENCY: this offer is FREE. If any item states a paid price or a partial discount for the product, rewrite it as free/gratis. Never mix "free" with a leftover price/percent.`
+    ? `PRICING CONSISTENCY: this offer is FREE. If an item states the CURRENT price as paid or a partial discount, rewrite it as free/gratis; never mix "free" with a leftover current price/percent. The crossed-out OLD price stays the old price — never turn it into "free".`
     : `PRICING CONSISTENCY: this offer costs "${params.newPrice}" ${params.currency} with "${params.discount}" off (was "${params.oldPrice}"). If any item presents the product as free / gratis / gratuito / бесплатно / "100%" / "0", rewrite it to reflect ${params.newPrice} ${params.currency} and ${params.discount} off — this is the ONE case where changing the price wording is required. Leave all other prices/numbers unchanged.`;
   const terms = (Array.isArray(b.terminology) ? b.terminology : []).slice(0, 40).map(t => `"${t.src}"→"${t.target}"`).join(', ');
   const persons = (Array.isArray(b.personPlan) ? b.personPlan : []).slice(0, 20).map(p => p.target).filter(Boolean).join(', ');
@@ -893,8 +915,14 @@ function reviewSystem(params, brief, pricingMode, { strong = false } = {}) {
   ].filter(Boolean).join('\n');
 }
 
-const REVIEW_SHARD_UNITS = parseInt(process.env.REVIEW_SHARD_UNITS || '120', 10);
-const REVIEW_SHARD_CHARS = parseInt(process.env.REVIEW_SHARD_CHARS || '36000', 10);
+// Measured 2026-09-23 on GPT-6 Astra: one 120-fragment review call at the
+// strong tier generated for minutes and hit the 300 s timeout, and the shards
+// ran one after another — the editor pass alone held a job for 15+ minutes.
+// Smaller shards, reviewed in parallel, keep the whole-file view per shard
+// (page order, source next to translation) at a fraction of the wall-clock.
+const REVIEW_SHARD_UNITS = parseInt(process.env.REVIEW_SHARD_UNITS || '40', 10);
+const REVIEW_SHARD_CHARS = parseInt(process.env.REVIEW_SHARD_CHARS || '14000', 10);
+const REVIEW_CONCURRENCY = Math.max(1, parseInt(process.env.REVIEW_CONCURRENCY || '6', 10));
 
 async function reviewFile(relpath, fragments, params, brief, pricingMode, { strong = false } = {}) {
   const list = (Array.isArray(fragments) ? fragments : []).filter(f => f && f.id != null && typeof f.cur === 'string' && f.cur.trim());
@@ -911,14 +939,21 @@ async function reviewFile(relpath, fragments, params, brief, pricingMode, { stro
   const improved = {};
   let rejected = 0;
   let error = null;
-  for (const shard of shards) {
+  const limit = pLimit(REVIEW_CONCURRENCY);
+  await Promise.all(shards.map(shard => limit(async () => {
     const items = shard.map(f => ({ id: String(f.id), ctx: f.ctx || '', src: String(f.src || '').slice(0, 1500), cur: String(f.cur) }));
     const user = `File: ${relpath}. Review these ${items.length} fragments (page order; "src" = original, "cur" = current ${langDirective(params)} text). Return via the tool only the ids you improved.\n${JSON.stringify(items)}`;
     let obj = null;
     try {
       const r = await ai.toolCall({
         role: strong ? 'strong' : 'text', stableSystem: system, user, toolName: 'review', description: 'Emit the improved fragments.',
-        schema: REVIEW_SCHEMA, maxTokens: Math.min(32000, 3000 + items.length * 350), temperature: 0.2, timeoutMs: 300000, retries: 1,
+        // 150 s: a 40-fragment shard normally answers in about a minute; a
+        // slower answer goes to the backup model instead of waiting it out.
+        schema: REVIEW_SCHEMA, maxTokens: Math.min(32000, 3000 + items.length * 350), temperature: 0.2, timeoutMs: 150000, retries: 1,
+        // "high", not the strong tier's "xhigh": a 40-fragment review at xhigh
+        // ran into the 300 s timeout, retried and held a job for 9+ minutes
+        // (-ALQSZpiV5KT); at "high" the same shard answers in about a minute.
+        effort: 'high',
       });
       obj = r.obj;
     } catch (e) { error = e; obj = null; }
@@ -934,7 +969,7 @@ async function reviewFile(relpath, fragments, params, brief, pricingMode, { stro
       if (check.unchanged) continue;
       improved[f.id] = check.text;
     }
-  }
+  })));
   return error && !Object.keys(improved).length ? { improved, rejected, error: error.message } : { improved, rejected };
 }
 

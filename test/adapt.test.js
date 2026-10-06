@@ -134,9 +134,11 @@ test('the adaptation never touches prices, discounts, geo forms or copy length',
   for (const forbidden of ['priceConsistency', 'applyDiscount', 'geoforms', 'textAgent', 'shortenAgent']) {
     assert.doesNotMatch(source, new RegExp(forbidden), `an "adapt" job must not run ${forbidden}`);
   }
-  // Images ARE adapted here: a picture of the old topic contradicts the copy.
-  assert.match(source, /imageAgent\.analyzeImage/);
-  assert.match(source, /shouldRedrawForTopic/);
+  // Images ARE adapted here, by the translator's own image stage (offer photo,
+  // composites, per-edit quality control): a picture of the old topic or the
+  // old product contradicts the copy.
+  assert.match(source, /shared\.processImages\(/);
+  assert.match(source, /imageAgent\.enforceImageSignoff/);
   // ...and once they are edited they leave the byte-for-byte contract, which
   // must still cover the backend files.
   assert.match(source, /integritySnapshot\(siteRoot, \{ includeImages: !withImages \}\)/);

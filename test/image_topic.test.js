@@ -57,11 +57,13 @@ test('both pipelines route an old-topic picture to the redraw', () => {
   assert.match(translate, /const redrawForTopic = imageAgent\.shouldRedrawForTopic\(analysis, params, brief\)/);
   // It must survive every "leave it alone" branch: no offer photo, no words, design banner.
   assert.match(translate, /!hasOfferPhoto && !synthesizeFormPackage && !redrawForTopic/);
-  assert.match(translate, /hasWords \|\| analysis\.brandOnImage \|\| synthesizeFormPackage \|\| redrawForTopic/);
+  assert.match(translate, /wordsToEdit \|\| synthesizeFormPackage \|\| redrawForTopic/);
+  assert.match(translate, /const wordsToEdit = imageAgent\.isAdapting\(params\) \? !!adaptReason : \(hasWords \|\| analysis\.brandOnImage\)/);
   assert.match(translate, /!isReviewImg && !synthesizeFormPackage && !redrawForTopic/);
   assert.match(translate, /analyzeImage\(buf, mime, params, brief\)/);
 
+  // The adapt service runs the very same image stage.
   const adapt = fs.readFileSync(path.join(__dirname, '..', 'src', 'adaptPipeline.js'), 'utf8');
-  assert.match(adapt, /redrawForTopic \|\| synthesizeFormPackage \|\| hasWords \|\| analysis\.brandOnImage/);
-  assert.match(adapt, /reencode/, 'a .webp sibling must not keep showing the old subject');
+  assert.match(adapt, /shared\.processImages\(/);
+  assert.match(translate, /imageAgent\.reencode\(buf, sib\.ext, dims\)/, 'a .webp sibling must not keep showing the old subject');
 });

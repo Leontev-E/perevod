@@ -120,7 +120,7 @@ ${FONTS}<style>${CSS}</style></head><body>
 <div class="top">
   <a class="brand" href="/">
     <div class="logo" id="heroLogo">П</div>
-    <div><h1><span class="grad-text">AI‑редактор лендингов</span></h1><div class="sub">Переводите сайты под новое ГЕО, сокращайте текст без потери смысла или меняйте вертикаль и форм-фактор оффера. Формы, код и вёрстка защищены на каждом шаге.</div></div>
+    <div><h1><span class="grad-text">AI‑редактор лендингов</span></h1><div class="sub">Переводите сайты под новое ГЕО, сокращайте текст без потери смысла или меняйте сам оффер: название, фото товара, вертикаль и форм-фактор. Формы, код и вёрстка защищены на каждом шаге.</div></div>
   </a>
   <div class="row">${action}<a class="btn ghost" href="/settings">⚙ Настройки</a></div>
 </div>
@@ -174,17 +174,17 @@ function verticalSection(idPrefix, what) {
     <label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="verticalToggle" id="${p}-vertical-toggle" style="width:auto;height:18px"> Изменить вертикаль</label>
     <div id="${p}-vertical-wrap" style="margin-top:10px;display:none">
       <div class="grid3">
-        <div class="field"><label>Текущая вертикаль <span class="hint" style="display:inline">— по желанию</span></label>
+        <div class="field"><label>Текущая вертикаль <span class="hint" style="display:inline">(по желанию)</span></label>
           <input type="text" name="verticalFrom" list="${p}-vertical-options" placeholder="Например: суставы" autocomplete="off">
-          <span class="hint">Если пусто — определим по тексту.</span></div>
+          <span class="hint">Если пусто, определим по тексту.</span></div>
         <div class="field" style="grid-column:span 2"><label>Новая вертикаль</label>
           <input type="text" name="verticalTo" id="${p}-vertical-to" list="${p}-vertical-options" placeholder="Например: гипертония" autocomplete="off">
           <span class="hint">Под какую тему переписать лендинг: проблема, симптомы, механизм, отзывы, эксперт.</span></div>
       </div>
       <datalist id="${p}-vertical-options">${VERTICALS.map(v => `<option value="${esc(v)}">`).join('')}</datalist>
-      <div class="field"><label>Про новый продукт <span class="hint" style="display:inline">— по желанию</span></label>
+      <div class="field"><label>Про новый продукт <span class="hint" style="display:inline">(по желанию)</span></label>
         <textarea name="verticalNotes" maxlength="3000" placeholder="Что это за продукт, из чего, какие обещания важны, какие нельзя давать. Например: капсулы на экстракте боярышника, нормализует давление за 2 недели, без клинических цифр"></textarea>
-        <span class="hint">Структура, цены, формы, имена и кнопки остаются. Переписывается только смысловой текст: заголовки, проблема, механизм, преимущества, отзывы, слова эксперта, подписи к картинкам${what ? ' — ' + what : ''}.</span></div>
+        <span class="hint">Структура, цены, формы, имена и кнопки остаются. Переписывается только смысловой текст: заголовки, проблема, механизм, преимущества, отзывы, слова эксперта, подписи к картинкам${what ? ', ' + what : ''}.</span></div>
     </div>
   </div>
   <script>(function(){var t=document.getElementById('${p}-vertical-toggle'),w=document.getElementById('${p}-vertical-wrap'),to=document.getElementById('${p}-vertical-to');function sync(){w.style.display=t.checked?'block':'none';to.required=t.checked;}t.addEventListener('change',sync);sync();})();</script>`;
@@ -195,7 +195,7 @@ const FORM_FACTORS = ['гель', 'крем', 'мазь', 'капсулы', 'т�
 // Shared by the translation form and the offer-adaptation form.
 function formFactorField(idPrefix, { required = false } = {}) {
   return `<div class="field">
-    <label>Новый форм-фактор ${required ? '' : '<span class="hint" style="display:inline">— по желанию</span>'}</label>
+    <label>Новый форм-фактор ${required ? '' : '<span class="hint" style="display:inline">(по желанию)</span>'}</label>
     <input type="text" name="offerForm" id="${idPrefix}-offer-form" list="${idPrefix}-offer-form-options" placeholder="Например: гель" autocomplete="off">
     <datalist id="${idPrefix}-offer-form-options">${FORM_FACTORS.map(v => `<option value="${esc(v)}">`).join('')}</datalist>
     <span class="hint">Если не выбран новый форм-фактор, сохраним исходный. При замене перепишем связанные инструкции и упаковку без выдумывания дозировки.</span>
@@ -242,7 +242,7 @@ function uploadPage(opts) {
     <div class="field"><label>Скидка</label><input type="text" name="discount" placeholder="50%" required></div>
   </div>
   <div class="field">
-    <label>Фото оффера <span class="hint" style="display:inline">— по желанию</span></label>
+    <label>Фото оффера <span class="hint" style="display:inline">(по желанию)</span></label>
     <input type="file" name="offerPhotos" accept="image/*" multiple>
     <span class="hint">Реальные фото нового продукта — ими заменим товар на лендинге (баннеры с текстом переводим отдельно). Без них продуктовые фото останутся как есть.</span>
   </div>
@@ -352,30 +352,46 @@ function adaptPage(opts) {
   const banner = providerBanner(opts, 'адаптация');
   return layout('Смена оффера', `${banner}<div class="card">
 <div class="tag" style="margin-bottom:18px">Смена оффера без перевода</div>
-<h2>Тот же лендинг — другой оффер</h2>
-<div class="note" style="margin:6px 0 22px">Язык страницы, объём текста, цены, формы и вёрстка остаются как есть. Меняется только то, ЧЕМ является оффер: вертикаль (суставы → гипертония) и/или форм-фактор (крем → капсулы). Ничего не переводим и не сокращаем.</div>
+<h2>Тот же лендинг, другой оффер</h2>
+<div class="note" style="margin:6px 0 22px">Язык страницы, объём текста, цены, формы и вёрстка остаются как есть. Меняется сам оффер: название, фото товара, вертикаль (суставы → гипертония) и/или форм-фактор (крем → капсулы). Ничего не переводим и не сокращаем.</div>
 <form method="post" action="/adapt-upload" enctype="multipart/form-data" id="adapt-form">
   <div class="field">
     <label>Лендинг (.zip)</label>
     <div class="drop" id="adapt-drop"><input type="file" name="archive" id="adapt-file" accept=".zip" required style="display:none">
       <div id="adapt-dropmsg" class="disp" style="font-size:19px;font-weight:600;color:var(--ink)">Перетащите ZIP сюда</div>
       <div style="margin-top:6px">или <a href="#" id="adapt-pick">выберите файл</a></div></div>
-    <span class="hint">Язык лендинга и название оффера определим сами по тексту. Файлы api.php, error.php, success.php и папки success/ error/ не трогаем.</span>
+    <span class="hint">Язык лендинга и старое название оффера определим сами по тексту. Файлы api.php, error.php, success.php и папки success/ error/ не трогаем.</span>
+  </div>
+
+  <div class="field">
+    <label>Название нового оффера <span class="hint" style="display:inline">(по желанию)</span></label>
+    <input type="text" name="newOfferName" id="ad-new-name" maxlength="120" placeholder="Например: Normoton" autocomplete="off">
+    <span class="hint">Заменим старое название везде: в тексте, заголовках, отзывах и на картинках, буква в букву как написано здесь. Оставьте пустым, если название не меняется.</span>
+  </div>
+
+  <div class="field">
+    <label>Фото нового оффера <span class="hint" style="display:inline">(по желанию, до 8)</span></label>
+    <div class="drop" id="ad-photo-drop" style="padding:22px"><input type="file" name="offerPhotos" id="ad-photos" accept="image/*" multiple style="display:none">
+      <div id="ad-photo-msg" class="disp" style="font-size:17px;font-weight:600;color:var(--ink)">Перетащите фото товара сюда</div>
+      <div style="margin-top:6px">или <a href="#" id="ad-photo-pick">выберите файлы</a> <a href="#" id="ad-photo-clear" style="display:none;margin-left:10px">убрать</a></div></div>
+    <div id="ad-photo-thumbs" style="display:flex;flex-wrap:wrap;gap:10px;margin-top:10px"></div>
+    <div id="ad-photo-noname" class="alert" style="display:none;margin-top:10px">Если у нового товара другое название, впишите его выше: иначе в тексте останется старое.</div>
+    <span class="hint">Реальные фото упаковки нового товара: PNG без фона или фото на белом фоне (белый фон уберём сами). Первое фото главное: им заменим товар на продуктовых картинках и подставим новую упаковку в руки людей на фото из отзывов. Лица, позы и фон при этом не меняются, каждую правку сверяем с оригиналом.</span>
   </div>
 
   ${verticalSection('ad', 'язык страницы при этом не меняется')}
   ${formFactorField('ad')}
   <div class="field">
-    <label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="adaptImages" checked style="width:auto;height:18px"> Адаптировать картинки под новый оффер</label>
-    <span class="hint">Картинки, которые показывают старую тему (больной сустав, схема органа, «до/после»), перерисовываются под новую — с той же композицией, цветами и размером. Текст на баннерах переписывается, упаковка перестраивается под новый форм-фактор. Иконки, логотипы и платёжные значки не трогаем. Работает на ключе kie.ai; без него тексты всё равно адаптируются.</span>
+    <label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="adaptImages" id="ad-images" checked style="width:auto;height:18px"> Адаптировать картинки под новый оффер</label>
+    <span class="hint">Товар на картинках меняем на фото нового оффера. Картинки со старой темой (больной сустав, схема органа, «до/после») перерисовываем под новую с той же композицией, цветами и размером. Надписи на картинках правим только там, где стоит старое название, форма или тема, язык остаётся. Если правка испортила лицо или буквы, остаётся оригинал. Иконки, логотипы и платёжные значки не трогаем. Работает на ключе kie.ai; без него тексты всё равно адаптируются.</span>
   </div>
 
   <div class="alert ok" style="margin:18px 0">
-    <b>Что меняем:</b> проблему и симптомы, механизм действия, преимущества, слова эксперта, отзывы, заголовки, подписи к картинкам, упаковку и способ применения.<br>
-    <b>Что не трогаем:</b> язык, объём текста, цены и скидки, формы и скрытые поля, таймеры, имена, ссылки, код и картинки.
+    <b>Что меняем:</b> название, товар на фото, проблему и симптомы, механизм действия, преимущества, слова эксперта, отзывы, заголовки, подписи и надписи на картинках, упаковку и способ применения.<br>
+    <b>Что не трогаем:</b> язык, объём текста, цены и скидки, формы и скрытые поля, таймеры, имена людей, ссылки и код.
   </div>
   <button class="btn big" type="submit" id="adapt-go">Адаптировать оффер →</button>
-  <div class="note">На выходе — превью, отчёт и готовый ZIP. Если где-то осталась старая тема или старый форм-фактор, архив честно помечается «нужна проверка».</div>
+  <div class="note">На выходе: превью, отчёт с картинками «до/после» и готовый ZIP. Если где-то осталась старая тема, старое название или старый форм-фактор, архив честно помечается «нужна проверка».</div>
 </form></div>
 <script>
 (function(){
@@ -385,10 +401,23 @@ file.onchange=function(){if(file.files[0])msg.textContent='📦 '+file.files[0].
 ['dragover','dragenter'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add('drag');});});
 ['dragleave','drop'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.remove('drag');});});
 drop.addEventListener('drop',function(e){if(e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
+var photos=document.getElementById('ad-photos'),pdrop=document.getElementById('ad-photo-drop'),pmsg=document.getElementById('ad-photo-msg'),thumbs=document.getElementById('ad-photo-thumbs'),clear=document.getElementById('ad-photo-clear'),nameInput=document.getElementById('ad-new-name'),noname=document.getElementById('ad-photo-noname');
+function syncHint(){noname.style.display=(photos.files.length&&!nameInput.value.trim())?'block':'none';}
+function showPhotos(){thumbs.innerHTML='';var n=photos.files.length;clear.style.display=n?'inline':'none';pmsg.textContent=n?('🖼 Фото: '+n+(n>8?' (больше 8, лишние не примем)':'')):'Перетащите фото товара сюда';
+for(var i=0;i<n&&i<8;i++){var f=photos.files[i];var box=document.createElement('div');box.style.cssText='width:88px;text-align:center;font-size:11px;color:var(--muted)';var im=document.createElement('img');im.style.cssText='width:88px;height:88px;object-fit:contain;border:1px solid var(--line);border-radius:10px;background:#fff';im.src=URL.createObjectURL(f);box.appendChild(im);var cap=document.createElement('div');cap.textContent=i===0?'главное':('фото '+(i+1));box.appendChild(cap);thumbs.appendChild(box);}
+if(n)document.getElementById('ad-images').checked=true;syncHint();}
+document.getElementById('ad-photo-pick').onclick=function(e){e.preventDefault();photos.click();};
+clear.onclick=function(e){e.preventDefault();photos.value='';showPhotos();};
+photos.onchange=showPhotos;nameInput.addEventListener('input',syncHint);
+['dragover','dragenter'].forEach(function(ev){pdrop.addEventListener(ev,function(e){e.preventDefault();pdrop.classList.add('drag');});});
+['dragleave','drop'].forEach(function(ev){pdrop.addEventListener(ev,function(e){e.preventDefault();pdrop.classList.remove('drag');});});
+pdrop.addEventListener('drop',function(e){if(e.dataTransfer.files.length){photos.files=e.dataTransfer.files;showPhotos();}});
 document.getElementById('adapt-form').addEventListener('submit',function(e){
   var v=document.getElementById('ad-vertical-toggle').checked&&document.getElementById('ad-vertical-to').value.trim();
   var f=document.getElementById('ad-offer-form').value.trim();
-  if(!v&&!f){e.preventDefault();alert('Выберите хотя бы одно изменение: новую вертикаль или новый форм-фактор.');return;}
+  var n=nameInput.value.trim(),ph=photos.files.length;
+  if(!v&&!f&&!n&&!ph){e.preventDefault();alert('Выберите хотя бы одно изменение: новое название, фото оффера, новую вертикаль или новый форм-фактор.');return;}
+  if(ph>8){e.preventDefault();alert('Фото оффера можно загрузить не больше 8.');return;}
   var g=document.getElementById('adapt-go');g.disabled=true;g.textContent='Загружаем…';
 });
 })();
@@ -404,8 +433,10 @@ function jobPage(job) {
   const shortenTarget = p.shortenMode === 'percent'
     ? `сократить примерно на <b>${esc(p.reductionPercent)}%</b>`
     : `цель около <b>${esc(p.targetWords)} слов</b>`;
+  const adaptSummary = (p.newOfferName ? ` · <span class="muted">Новое название: ${esc(p.newOfferName)}</span>` : '')
+    + (p.offerPhotos ? ` · <span class="muted">Фото оффера: ${esc(p.offerPhotos)}</span>` : '');
   const summary = isAdapt
-    ? `<b>Смена оффера</b><span class="muted"> · без перевода и сокращения; язык, цены и формы сохраняются</span>${formSummary}`
+    ? `<b>Смена оффера</b><span class="muted"> · без перевода и сокращения; язык, цены и формы сохраняются</span>${adaptSummary}${formSummary}`
     : (isShorten
       ? `<b>Сокращение лендинга</b> · ${shortenTarget}<span class="muted"> · формы, код и изображения защищены</span>${formSummary}`
       : `<b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}`);
@@ -432,13 +463,16 @@ function showResult(r){if(!r)return;var needsReview=!!(r.signoff&&r.signoff.verd
 if(r.report&&r.report.vertical&&r.report.vertical.enabled){var vt=r.report.vertical;h+='<div style="margin-top:18px"><b>Смена вертикали</b><div class="kv"><span>Тема</span><b>'+esc(vt.from||'—')+' → '+esc(vt.to||'—')+'</b></div>'+(vt.unavailable?'<div class="alert" style="margin-top:12px">ИИ-анализ страницы не ответил — вертикаль не изменена, проверьте текст.</div>':'<div class="kv"><span>Переписано фрагментов</span><b>'+(vt.rewritten||0)+'</b></div><div class="kv"><span>Без изменений</span><b>'+(vt.kept||0)+'</b></div><div class="kv"><span>Отклонено защитой</span><b>'+(vt.rejected||0)+'</b></div><div class="kv"><span>Остаток старой темы</span><b>'+(vt.unresolved||0)+'</b></div>'+(vt.expertSpecialty?'<div class="kv"><span>Эксперт</span><b>'+esc(vt.expertSpecialty)+'</b></div>':''))+'</div>';if(vt.unresolved){h+='<div class="alert" style="margin-top:12px">Остались упоминания старой вертикали — проверьте их в превью.</div>';}}
 if(r.report&&r.report.render&&r.report.render.verdict){var rv=r.report.render;if(rv.verdict==='regression'){h+='<div class="alert" style="margin-top:16px">Возможно, где-то поехал элемент — на всякий случай откройте превью и проверьте глазами.</div>';}else if(rv.verdict==='ok'){h+='<div class="alert ok" style="margin-top:16px">Проверили в настоящем браузере — вёрстка и форма на месте.</div>';}}
 if(IS_ADAPT&&r.report){var ar=r.report;var at=ar.totals||{};
-h+='<div style="margin-top:18px"><b>Что изменилось</b><div class="kv"><span>Изменено фрагментов</span><b>'+(at.changed||0)+' из '+(at.units||0)+'</b></div><div class="kv"><span>Файлов обработано</span><b>'+(at.textFiles||0)+'</b></div><div class="kv"><span>Откатов (защита вёрстки)</span><b>'+(at.filesRolledBack||0)+'</b></div><div class="kv"><span>Картинки</span><b>не тронуты ('+(at.imagesTotal||0)+')</b></div></div>';
+h+='<div style="margin-top:18px"><b>Что изменилось</b><div class="kv"><span>Изменено фрагментов</span><b>'+(at.changed||0)+' из '+(at.units||0)+'</b></div><div class="kv"><span>Файлов обработано</span><b>'+(at.textFiles||0)+'</b></div><div class="kv"><span>Откатов (защита вёрстки)</span><b>'+(at.filesRolledBack||0)+'</b></div><div class="kv"><span>Картинок изменено</span><b>'+(at.imagesChanged||0)+' из '+(at.imagesTotal||0)+'</b></div></div>';
 if(ar.detected){h+='<div style="margin-top:18px"><b>Определено по странице</b><div class="kv"><span>Язык</span><b>'+esc(ar.detected.language||'—')+'</b></div>'+(ar.detected.offerNames&&ar.detected.offerNames.length?'<div class="kv"><span>Оффер</span><b>'+esc(ar.detected.offerNames.join(', '))+'</b></div>':'')+'</div>';}
-if(ar.vertical&&ar.vertical.renamedOffer&&ar.vertical.renamedOffer.hits){h+='<div class="kv"><span>Оффер переименован</span><b>'+esc((ar.vertical.renamedOffer.from||[]).join(', '))+' → '+esc(ar.vertical.renamedOffer.to)+'</b></div>';}
-if(ar.imagesSummary){var im=ar.imagesSummary;h+='<div style="margin-top:18px"><b>Картинки</b><div class="kv"><span>Перерисовано / изменено</span><b>'+(im.edited||0)+' из '+(im.total||0)+'</b></div><div class="kv"><span>Оставлено как есть</span><b>'+(im.left||0)+'</b></div></div>';}
+if(ar.rename){var rn=ar.rename;h+='<div style="margin-top:18px"><b>Название</b><div class="kv"><span>Было → стало</span><b>'+esc((rn.from||[]).join(', ')||'не найдено')+' → '+esc(rn.to)+'</b></div><div class="kv"><span>Фрагментов с новым названием</span><b>'+(rn.units||0)+'</b></div><div class="kv"><span>Старое название осталось</span><b>'+(rn.residue||0)+'</b></div></div>';if(rn.residue){h+='<div class="alert" style="margin-top:12px">Старое название осталось: '+(rn.residueItems||[]).slice(0,5).map(function(x){return '«'+esc(x.found)+'»';}).join(', ')+'. Проверьте эти места в превью.</div>';}}
+else if(ar.vertical&&ar.vertical.renamedOffer&&ar.vertical.renamedOffer.hits){h+='<div class="kv"><span>Оффер переименован</span><b>'+esc((ar.vertical.renamedOffer.from||[]).join(', '))+' → '+esc(ar.vertical.renamedOffer.to)+'</b></div>';}
+if(ar.imagesSummary){var im=ar.imagesSummary;h+='<div style="margin-top:18px"><b>Картинки</b><div class="kv"><span>Изменено</span><b>'+(im.edited||0)+' из '+(im.total||0)+'</b></div>'+(im.replaced?'<div class="kv"><span>Товар заменён на фото оффера</span><b>'+im.replaced+'</b></div>':'')+'<div class="kv"><span>Оставлено как есть</span><b>'+(im.left||0)+'</b></div></div>';
+var qf=(ar.imageQa&&ar.imageQa.failed)||[];if(qf.length){h+='<div class="alert" style="margin-top:12px">Правка не прошла проверку, оставлен оригинал: '+qf.map(function(x){return esc(x.relpath);}).join(', ')+'.</div>';}
+var kp=(ar.images||[]).filter(function(i){return i.kind==='left-no-offer-photo'||i.kind==='left-composite-failed'||i.kind==='left-composite-unavailable';});if(kp.length){h+='<div class="alert" style="margin-top:12px">Товар на этих фото остался прежним: '+kp.map(function(i){return esc(i.relpath);}).join(', ')+'. Чтобы заменить его, загрузите «Фото нового оффера» и запустите заново.</div>';}}
 else if(ar.imagesEnabled===false){h+='<div class="note" style="margin-top:12px">Картинки не адаптировались.</div>';}
 var chg=(ar.images||[]).filter(function(i){return i.changed;});
-if(chg.length){h+='<div style="margin-top:18px"><b>Картинки: до / после</b>';chg.forEach(function(i){h+='<div class="imgcmp"><figure><img src="'+i.original+'"><figcaption>до'+(i.subject?' · '+esc(i.subject):'')+'</figcaption></figure><figure><img src="'+i.preview+'"><figcaption>после'+(i.kind==='topic-redrawn'?' · новая вертикаль':(i.kind==='form-package'?' · новый форм-фактор':''))+'</figcaption></figure></div>';});h+='</div>';}
+if(chg.length){h+='<div style="margin-top:18px"><b>Картинки: до / после</b>';chg.forEach(function(i){h+='<div class="imgcmp"><figure><img src="'+i.original+'"><figcaption>до'+(i.subject?' · '+esc(i.subject):'')+'</figcaption></figure><figure><img src="'+i.preview+'"><figcaption>после'+(i.kind==='topic-redrawn'?' · новая вертикаль':((i.kind==='form-package'||i.kind==='form-package-synthesized')?' · новый форм-фактор':(i.kind==='product-replaced'?' · фото оффера':'')))+'</figcaption></figure></div>';});h+='</div>';}
 }else if(IS_SHORTEN&&r.report){var sr=r.report;h+='<div style="margin-top:18px"><b>Основной текст</b><div class="kv"><span>Было</span><b>'+(sr.sourceWords||0)+' слов</b></div><div class="kv"><span>Стало</span><b>'+(sr.finalWords||0)+' слов</b></div><div class="kv"><span>Сокращение</span><b>−'+(sr.reductionPercent||0)+'%</b></div><div class="kv"><span>Рабочая цель</span><b>≈'+(sr.effectiveTarget||0)+' слов</b></div></div>';
 if(sr.safetyAdjusted){h+='<div class="alert" style="margin-top:12px">Запрошенный объём был ниже безопасного минимума: редактор сохранил больше текста, чтобы не потерять смысл и аргументацию.</div>';}
 if(sr.audit){var qa=sr.audit;h+='<div style="margin-top:18px"><b>Независимый смысловой аудит</b><div class="kv"><span>Смысл и факты</span><b>'+(qa.coverageOk&&qa.factualFidelity?'сохранены':'нужна проверка')+'</b></div><div class="kv"><span>Сила аргументации</span><b>'+(qa.persuasionPreserved?'сохранена':'нужна проверка')+'</b></div><div class="kv"><span>Замечаний</span><b>'+((qa.issues&&qa.issues.length)||0)+'</b></div></div>';if(qa.summary){h+='<div class="note">'+esc(russianAuditSummary(qa.summary,qa))+'</div>';}}

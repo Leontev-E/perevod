@@ -70,7 +70,7 @@ pageContextLine(b),
 formFactorDirective(params, b),
 verticalDirective(params, b),
 free
-  ? `PRICING: this is a FREE giveaway (price "${params.newPrice}", ${params.discount} off). Use natural free wording; do NOT say the user pays and do NOT contradictorily mix "free" with "discount". If the source shows a specific price or a partial discount, convert it to free wording.`
+  ? `PRICING: this is a FREE giveaway (price "${params.newPrice}", ${params.discount} off). Use natural free wording; do NOT say the user pays and do NOT contradictorily mix "free" with "discount". If the source shows the CURRENT price or a partial discount, convert it to free wording. The crossed-out OLD price (the "was" price) stays a price: write it as ${params.oldPrice} ${params.currency} in the local format — it is the value the reader gets for free.`
   : `PRICING: current price "${params.newPrice}" ${params.currency}; old/crossed-out "${params.oldPrice}" ${params.currency}; discount "${params.discount}". Apply wherever a price/discount appears. IMPORTANT: if the source presents the product as free / gratis / "100%" / "0" cost, you MUST convert that to this PAID promo — write "${params.newPrice} ${params.currency}" and "${params.discount}" off; never keep "free"/"gratis"/"100%"/"0" for the product price.`,
 geoDirective(params, brief),
 `LANGUAGE: output must be 100% in ${langDirective(params)}. Never leave text in the source language or any third language.`,
@@ -390,13 +390,12 @@ async function translateUnits(units, params, brief, onProgress) {
   const batches = makeBatches(repUnits, lim.chars, lim.units);
   const limit = pLimit(cfg.claudeConcurrency);
   const repTx = {}; // rep.gid -> translation
-  let done = 0;
+  let finished = 0;
   // When the provider itself is out (no credits), every remaining batch is a
   // guaranteed miss. Grinding through the rest cost this job an HOUR before it
   // handed back an untranslated archive, so the first hard "no" stops the pass.
   let halted = '';
   await Promise.all(batches.map((batch) => limit(async () => {
-    done++;
     if (halted) return;
     if (ai.creditsExhausted()) { halted = 'credits'; return; }
     let res = {};
@@ -406,7 +405,8 @@ async function translateUnits(units, params, brief, onProgress) {
       if (onProgress) onProgress({ type: 'warn', msg: `батч ошибка: ${e.message}` });
     }
     Object.assign(repTx, res);
-    if (onProgress) onProgress({ type: 'progress', msg: `перевод текста: батч ${done}/${batches.length}` });
+    finished++;
+    if (onProgress) onProgress({ type: 'progress', msg: `перевод текста: готово пакетов ${finished} из ${batches.length}` });
   })));
   if (halted && onProgress) onProgress({ type: 'warn', msg: 'Перевод остановлен: ИИ-провайдер отклоняет запросы.' });
   // Fan out: every unit sharing a source string gets the SAME translation.

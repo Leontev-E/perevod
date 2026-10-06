@@ -284,9 +284,16 @@ test('writer stage is recomputed from final state after a successful repair', ()
     finalWords: 100,
     upperTarget: 110,
   }), true);
+  // A rewrite the gate rejected kept the fragment's valid text: still complete.
   assert.equal(writerStageComplete({
     responseComplete: true,
     validationFailures: [{ id: 'u1', reasons: ['protected-numbers'] }],
+    finalWords: 100,
+    upperTarget: 110,
+  }), true);
+  assert.equal(writerStageComplete({
+    responseComplete: true,
+    validationFailures: [{ id: 'index.html', reasons: ['file-safety-gate'] }],
     finalWords: 100,
     upperTarget: 110,
   }), false);
@@ -381,4 +388,14 @@ test('integrity snapshot detects any change to images or protected files', (t) =
   const result = verifyIntegrity(root, before);
   assert.equal(result.ok, false);
   assert.deepEqual(result.failures, [{ relpath: 'review.jpg', reason: 'changed' }]);
+});
+
+test('a repeated label survives the protected-copy gate after a rebuild (job 3nhJYRP0DfAh)', () => {
+  const { protectedFingerprints, missingProtected } = require('../src/shortenPipeline');
+  const { makeFileProcessor } = require('../src/extract');
+  const html = '<html><body><div class="chat"><p>Потребител пише съобщение</p><p>Потребител пише съобщение</p></div><p>Дълъг основен текст за продукта.</p></body></html>';
+  const scanned = makeFileProcessor('index.html', html).units.map(u => ({ ...u, repeats: u.text.trim() === 'Потребител пише съобщение' ? 2 : 1 }));
+  const rescanned = makeFileProcessor('index.html', html).units; // no `repeats`, like the gate's re-scan
+  assert.deepEqual(missingProtected(protectedFingerprints(scanned), protectedFingerprints(rescanned)), []);
+  assert.ok(protectedFingerprints(rescanned).size >= 1);
 });
