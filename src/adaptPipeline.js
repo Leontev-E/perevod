@@ -429,8 +429,10 @@ async function runJob(job) {
       log(id, 'step', 'Открываем оригинал и результат в браузере и сверяем…');
       const originalDir = path.join(dir, '_adapt_render_original');
       const originalRoot = extractZip(path.join(dir, 'upload.zip'), originalDir);
-      const before = await renderCheck(originalRoot, path.join(dir, 'render_orig.png'), {});
-      const after = await renderCheck(siteRoot, path.join(dir, 'render_out.png'), {});
+      const [before, after] = await Promise.all([
+        renderCheck(originalRoot, path.join(dir, 'render_orig.png'), {}),
+        renderCheck(siteRoot, path.join(dir, 'render_out.png'), {}),
+      ]);
       renderVerdict = compareRenders(before, after, {});
       try { fs.rmSync(originalDir, { recursive: true, force: true }); } catch { /* best effort */ }
       if (renderVerdict.verdict === 'ok') log(id, 'progress', 'Проверка в браузере: вёрстка, форма и сценарии на месте.');

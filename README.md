@@ -24,7 +24,7 @@ You upload a ZIP of a landing page and a few parameters (country, language, curr
 
 - **Human translation & localization** - not word-for-word: cities, reviewer names, phone codes and the whole tone are adapted to the target GEO.
 - **Offer swap** - the old product/brand is replaced by your offer name everywhere: body text, form fields, `<meta>` and even on images.
-- **Prices & discounts** - updated in text, in forms and inside JS promo logic (spinners, "pick a door", timers). Free-mode (0 / 100 %) is handled without "free + discount" contradictions.
+- **Prices & discounts** - updated in text, in forms and inside JS promo logic (spinners, "pick a door", timers). A free offer (price 0 or 100 % off) is presented as a "100% discount" in the target language - in the copy, the price slots and the form - never as "free" and never as 0 in the GEO currency; hidden fields and code-level prices keep the number 0.
 - **Images** - text banners are re-drawn in the target language; product shots can be replaced with your own offer photos; real review/lifestyle photos are edited (the new package composited in) so the page stays alive.
 - **Never breaks the layout** - the DOM skeleton is diffed before/after; any edit that would change the structure is rolled back automatically.
 - **Writing systems** - pick Cyrillic / Latin / Arabic for languages that use several (Uzbek, Kazakh, Serbian…).

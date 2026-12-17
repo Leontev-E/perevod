@@ -1530,8 +1530,10 @@ async function runJob(job) {
       log(id, 'step', 'Открываем оригинал и результат в Chromium: проверяем форму, JS, вёрстку и изображения…');
       const originalDir = path.join(dir, '_shorten_render_original');
       const originalRoot = extractZip(path.join(dir, 'upload.zip'), originalDir);
-      const originalRender = await renderCheck(originalRoot, path.join(dir, 'render_orig.png'), {});
-      const resultRender = await renderCheck(siteRoot, path.join(dir, 'render_out.png'), {});
+      const [originalRender, resultRender] = await Promise.all([
+        renderCheck(originalRoot, path.join(dir, 'render_orig.png'), {}),
+        renderCheck(siteRoot, path.join(dir, 'render_out.png'), {}),
+      ]);
       renderVerdict = compareRenders(originalRender, resultRender, {});
       try { fs.rmSync(originalDir, { recursive: true, force: true }); } catch { /* best effort */ }
       if (renderVerdict.verdict === 'ok') log(id, 'progress', 'Проверка Chromium: форма, сценарии и вёрстка не регрессировали.');

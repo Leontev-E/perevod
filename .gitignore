@@ -1,5 +1,7 @@
 # secrets & runtime state
 .env
+.env.*
+!.env.example
 data/
 uploads/
 jobs/
@@ -7,6 +9,17 @@ jobs/
 # node
 node_modules/
 npm-debug.log*
+package-lock.json
+
+# backups
+*.bak
+*.bak.*
+*.bak-*
+src.bak*
+*.old
+*.orig
+*.save
+*.sql*
 
 # proprietary / large sample content (never publish client landings)
 samples/
@@ -14,6 +27,7 @@ samples/
 prod.png
 Сустафлекс_готовые/
 docs/screenshots-src/
+visual_audit.js
 
 # build & OS junk
 *.log

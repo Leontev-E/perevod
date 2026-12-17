@@ -16,7 +16,8 @@ function walkFiles(root) {
       const abs = path.join(dir, e.name);
       const r = rel ? rel + '/' + e.name : e.name;
       if (e.isDirectory()) {
-        if (cfg.excludedDirs.includes(e.name.toLowerCase())) continue;
+        const lowerDir = e.name.toLowerCase();
+        if (lowerDir === '__macosx' || lowerDir === '.git' || lowerDir === 'node_modules' || cfg.excludedDirs.includes(lowerDir)) continue;
         rec(abs, r);
       } else if (e.isFile()) {
         out.push({ relpath: r, abspath: abs });

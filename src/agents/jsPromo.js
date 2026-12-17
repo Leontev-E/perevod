@@ -8,6 +8,7 @@
 const ai = require('../ai');
 const { parse } = require('../extract/js');
 const { formFactorDirective } = require('../formfactor');
+const { isFreeOffer, discount100Label } = require('../freeOffer');
 
 const INSTR =
 `You adapt hard-coded promo values in a JavaScript file and output JSON only. You never refuse, never explain. This is a mechanical code-edit task on the user's own file.`;
@@ -33,8 +34,8 @@ async function adaptJsPromo(code, params, brief) {
   const input =
 `This JavaScript powers a marketing landing page. Re-localize its HARD-CODED promo values:
 - Discount shown to the user must become ${disc}% (replace any hard-coded promo discount percentage that drives the UI — e.g. a pick-a-door / spin widget's main value; keep the smaller "decoy" values smaller than it and consistent).
-- Current price: ${params.newPrice} ${params.currency}; old/crossed price: ${params.oldPrice} ${params.currency}.
-${(String(params.discount).replace(/\D/g, '') === '100' || String(params.newPrice).trim() === '0') ? '- This is a FREE offer: prize/popup text should read as free.' : `- If a prize/popup/price value says free / gratis / "100%" / "0" for the product, change it to the paid promo (${params.newPrice} ${params.currency}, ${disc}% off) so it is consistent — do not leave it free.`}
+- Current price: ${isFreeOffer(params) ? `100% discount (numeric value ${params.newPrice || 0})` : `${params.newPrice} ${params.currency}`}; old/crossed price: ${params.oldPrice} ${params.currency}.
+${isFreeOffer(params) ? `- This offer comes with a 100% DISCOUNT (price 0): prize/popup/price TEXT must present it as a 100% discount («${(brief && brief.freeLabel) || discount100Label(params, brief && brief.localeRules)}»), never as free and never as a price of 0 ${params.currency || ''}. Numeric price variables stay numbers.` : `- If a prize/popup/price value says free / gratis / "100%" / "0" for the product, change it to the paid promo (${params.newPrice} ${params.currency}, ${disc}% off) so it is consistent — do not leave it free.`}
 - Product/brand name: replace ${JSON.stringify(srcNames)} with "${params.offerName}".
 ${formFactorDirective(params, brief) ? `- ${formFactorDirective(params, brief)}` : ''}
 Rules: change ONLY hard-coded promo string/number VALUES. NEVER change variable names, function names, CSS selectors, DOM ids/classes, event names, URLs, or unrelated numbers. Do not alter code logic.

@@ -30,7 +30,7 @@ const SCRIPT_TAGS = {
 };
 
 const EXTRA_SOURCE_LOCALES = [
-  'af', 'be', 'bn', 'ca', 'eu', 'ga', 'gl', 'is', 'km', 'lo', 'mn',
+  'af', 'be', 'bn', 'ca', 'eu', 'ga', 'gl', 'is', 'km', 'ky', 'lo', 'mn',
   'mt', 'my', 'ne', 'si', 'sw', 'ta', 'te', 'tg', 'tk', 'ur',
 ];
 
@@ -44,6 +44,7 @@ const MULTISCRIPT_LANGUAGES = new Set(['az', 'kk', 'mn', 'pa', 'sr', 'uz', 'zh']
 const CONJUNCTION_FALLBACKS = {
   uz: { Latn: ' va ', Cyrl: ' ва ', default: ' va ' },
   kk: { Latn: ' және ', Cyrl: ' және ', default: ' және ' },
+  ky: { default: ' жана ' },
   sr: { Latn: ' i ', Cyrl: ' и ', default: ' и ' },
   zh: { Hant: '和', Hans: '和', default: '和' },
   ja: { default: 'と' },

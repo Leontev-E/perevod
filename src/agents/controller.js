@@ -11,6 +11,7 @@ const { validateVerticalRewrite, verticalDirective } = require('../vertical');
 const cfg = require('../config');
 const { langDirective } = require('../util/lang');
 const lessons = require('../lessons');
+const { discount100Label } = require('../freeOffer');
 const {
   assignPersonTargets,
   reconcileAuditReplacements,
@@ -41,7 +42,7 @@ const PERSONA =
 async function getLocaleRules(params) {
   const input =
 `Return JSON facts for localizing to country ${params.country}, output language ${langDirective(params)}:
-{"countryNativeName":"name of ${params.country} written in ${langDirective(params)}","phonePrefix":"intl dialing code e.g. +7","phoneExample":"typical local phone format","cityExamples":["6 real cities of ${params.country}"],"nameExamples":["8 first names common in ${params.country}"],"surnameExamples":["6 surnames common in ${params.country}"],"currencyFormat":"how ${params.currency} prices are written in ${params.country}","freeWord":"the word for FREE (of charge) in ${langDirective(params)}, lowercase","discountPhrases":["3-5 common phrases in ${langDirective(params)} meaning 'with a discount' / 'at a discount' / 'discounted' as used on buttons and labels, lowercase"]}`;
+{"countryNativeName":"name of ${params.country} written in ${langDirective(params)}","phonePrefix":"intl dialing code e.g. +7","phoneExample":"typical local phone format","cityExamples":["6 real cities of ${params.country}"],"nameExamples":["8 first names common in ${params.country}"],"surnameExamples":["6 surnames common in ${params.country}"],"currencyFormat":"how ${params.currency} prices are written in ${params.country}","freeWord":"the word for FREE (of charge) in ${langDirective(params)}, lowercase","discount100":"the phrase '100% discount' in ${langDirective(params)} exactly as a shop prints it next to a price, lowercase where the language has case, with the digits 100 and the percent sign","discountPhrases":["3-5 common phrases in ${langDirective(params)} meaning 'with a discount' / 'at a discount' / 'discounted' as used on buttons and labels, lowercase"]}`;
   const { obj } = await ai.orchestrateJson({ instructions: 'You are a geography/locale facts function. Reply strict JSON only.', input, effort: 'low' });
   return (obj && typeof obj === 'object') ? obj : {};
 }
@@ -889,7 +890,7 @@ function reviewSystem(params, brief, pricingMode, { strong = false } = {}) {
   const b = brief || {};
   const lang = langDirective(params);
   const pricingLine = pricingMode === 'free'
-    ? `PRICING CONSISTENCY: this offer is FREE. If an item states the CURRENT price as paid or a partial discount, rewrite it as free/gratis; never mix "free" with a leftover current price/percent. The crossed-out OLD price stays the old price — never turn it into "free".`
+    ? `PRICING CONSISTENCY: this offer comes with a 100% DISCOUNT (price 0). If an item calls the product free / gratis / at no cost, states its CURRENT price (including 0 or "0 ${params.currency || ''}") or a partial discount, rewrite that as the 100% discount — in this language «${(brief && brief.freeLabel) || discount100Label(params, brief && brief.localeRules)}», inflected naturally. Never present the product as free and never mix in a leftover price. The crossed-out OLD price stays the old price. "Free" that is not about the product price (e.g. free delivery) stays.`
     : `PRICING CONSISTENCY: this offer costs "${params.newPrice}" ${params.currency} with "${params.discount}" off (was "${params.oldPrice}"). If any item presents the product as free / gratis / gratuito / бесплатно / "100%" / "0", rewrite it to reflect ${params.newPrice} ${params.currency} and ${params.discount} off — this is the ONE case where changing the price wording is required. Leave all other prices/numbers unchanged.`;
   const terms = (Array.isArray(b.terminology) ? b.terminology : []).slice(0, 40).map(t => `"${t.src}"→"${t.target}"`).join(', ');
   const persons = (Array.isArray(b.personPlan) ? b.personPlan : []).slice(0, 20).map(p => p.target).filter(Boolean).join(', ');
@@ -1042,11 +1043,11 @@ async function finalSignoff(summary) {
     changedImages: changedImages
   };
   const input =
-`Localization job summary. Give a short human verdict (2-4 sentences): is it safe to ship, anything to double-check?
+`Localization job summary. Give a short human verdict in Russian (2-3 concise sentences): is it safe to ship, anything to double-check?
 ${JSON.stringify(compact)}
 Return strict JSON: { "verdict": "ok" | "review", "message": "..." }`;
   try {
-    const { obj } = await ai.orchestrateJson({ instructions: PERSONA, input, effort: 'low' });
+    const { obj } = await ai.orchestrateJson({ instructions: PERSONA, input, effort: 'low', timeoutMs: 25000 });
     return (obj && typeof obj === 'object') ? obj : { verdict: 'ok', message: '' };
   } catch { return { verdict: 'ok', message: '' }; }
 }

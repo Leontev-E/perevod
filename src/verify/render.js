@@ -63,7 +63,7 @@ async function renderCheck(root, shotPath, opts) {
   const port = srv.address().port;
   let browser;
   try {
-    browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] });
+    browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-crash-reporter', '--disable-breakpad', '--disable-gpu', '--disable-extensions'] });
     const page = await browser.newPage();
     await page.setViewport({ width: 420, height: 900 });
     const errors = [];
@@ -118,22 +118,26 @@ async function renderCheck(root, shotPath, opts) {
       };
     }
     let bubbles = 0;
+    let idleTicks = 0;
     for (let i = 0; i < 12; i++) {
-      await new Promise(r => setTimeout(r, 1300));
+      await new Promise(r => setTimeout(r, 700));
       // Drive the funnel forward: click a quiz/game element. The selector list
       // covers common landing patterns PLUS the form-kit games we inject
       // (door-face = door kit, .spin-button = wheel kit, .medboxes-kit .box =
       // medboxes kit) so a replaced form actually gets revealed during the check.
-      await page.evaluate(() => {
+      const clicked = await page.evaluate(() => {
         const sels = ['.answer', '[data-answer]', '.quiz button', '.variants button', 'button.next', '.btn-next', '.answers button',
           '.door-kit .door-face', '.door-kit [data-door-card] button', '.wheel-kit .spin-button', '.wheel-kit #spinButton',
           '.medboxes-kit .box', '.medboxes-kit .door', '[class*=door]'];
-        for (const s of sels) { const el = document.querySelector(s); if (el && el.offsetParent) { el.click(); return; } }
-      }).catch(() => {});
+        for (const s of sels) { const el = document.querySelector(s); if (el && el.offsetParent) { el.click(); return true; } }
+        return false;
+      }).catch(() => false);
       const c = await page.evaluate(() => document.querySelectorAll('.box,.message,.msg,.chat__item,.b-msg,li,.review').length).catch(() => 0);
-      if (c > bubbles) bubbles = c;
+      if (c > bubbles) { bubbles = c; idleTicks = 0; }
+      else if (!clicked) { idleTicks++; if (i >= 1 && idleTicks >= 2) break; }
+      else { idleTicks = 0; }
     }
-    await new Promise(r => setTimeout(r, 1200));
+    await new Promise(r => setTimeout(r, 500));
     // Semantic probes (in addition to the bubble/form-visible counts). These
     // catch the classes of bugs the regression-diff misses: an unstyled form
     // (kit CSS not scoped), a kit form with an empty price, broken <img>
@@ -335,7 +339,10 @@ async function probeSubmit(page, geo) {
       try { if (btn) btn.click(); else if (form.requestSubmit) form.requestSubmit(); else form.submit(); } catch (e) { /* noop */ }
       return { hasForm: true, hidden: Array.from(form.querySelectorAll('input[type=hidden]')).map(i => i.name).filter(Boolean) };
     });
-    await new Promise(r => setTimeout(r, 1500)); // let an async post fire
+    if (!filled || filled.hasForm === false) {
+      return { probed: true, hasForm: false, posts: 0, submitPosts: false, submitUrl: '', submitHasSub: false, submitHasGeo: false };
+    }
+    await new Promise(r => setTimeout(r, 1200)); // let an async post fire
     const cap = await page.evaluate(() => window.__cap || { posts: [], forms: [] });
     const posts = cap.posts || [];
     const forms = cap.forms || [];

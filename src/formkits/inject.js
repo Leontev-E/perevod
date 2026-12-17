@@ -14,6 +14,7 @@ const path = require('path');
 const parse5 = require('parse5');
 const kits = require('./index');
 const { locateInSite } = require('./locate');
+const { isFreeOffer, discount100Label, capitalizeFirst } = require('../freeOffer');
 
 const ASSET_DIR_NAME = 'assets';          // created at site root, holds kit assets
 const ASSET_PREFIX = '_formkit';          // e.g. assets/_formkit-door/
@@ -73,6 +74,10 @@ function hiddenInputsHtml(hidden, skipNames) {
 
 // ---- marker rewriting ----
 function priceWithCurrency(params, which) {
+  // A free offer shows "100% discount" in the landing language as its new
+  // price, never "0 <currency>" (owner decision 2026-11-12). The kit price block
+  // is translate="no", so the phrase has to be final here.
+  if (which !== 'old' && params.freeLabel) return capitalizeFirst(params.freeLabel);
   // newPrice/oldPrice are raw numbers; show them with the buyer's currency.
   const cur = params.currency || '';
   const v = String(which === 'old' ? (params.oldPrice || '') : (params.newPrice || '')).trim();
@@ -206,7 +211,8 @@ function injectFormKit(siteRoot, params, offerPhotos) {
     // span and a blank bold price) even when the buyer set oldPrice/newPrice.
     oldPrice: params.oldPrice || '',
     newPrice: params.newPrice || '',
-    currency: params.currency || ''
+    currency: params.currency || '',
+    freeLabel: isFreeOffer(params) ? discount100Label(params) : ''
   };
   let rendered = renderKit(id, kitHtml, assetInfo.urlBase, action, contract.hidden);
 

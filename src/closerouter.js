@@ -68,6 +68,8 @@ function classify(status, json, url) {
     err.credits = true; STATE.creditsAt = Date.now(); STATE.creditsMsg = msg;
   } else if (status === 429) {
     err.rateLimited = true;
+  } else if (status === 403 && /temporarily unavailable|provider.*unavailable|overloaded|retry shortly|try again/i.test(msg)) {
+    err.modelUnavailable = true;
   } else if (status === 401 || status === 403) {
     err.auth = true;
   } else if (status === 404 || status === 400 && /model|not found|unsupported/i.test(msg)) {
@@ -85,13 +87,20 @@ function classify(status, json, url) {
   return err;
 }
 
-async function request(path, body, { retries = 2, timeoutMs = 180000, method = 'POST', key } = {}) {
+async function request(path, body, { retries = 2, timeoutMs = 180000, method = 'POST', key, signal } = {}) {
   const url = cfg.closerouter.baseUrl.replace(/\/+$/, '') + path;
   let keySwitchesLeft = Math.max(0, settings.getCloserouterKeys().length - 1);
   let usedKey = key || activeKey();
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal && signal.aborted) {
+      const e = new Error('closerouter request aborted');
+      e.cancelled = true;
+      throw e;
+    }
     const ctrl = new AbortController();
+    const onExternalAbort = () => ctrl.abort();
+    if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
     const t = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(url, {
@@ -103,6 +112,7 @@ async function request(path, body, { retries = 2, timeoutMs = 180000, method = '
       // for 27+ minutes on 2026-09-24.
       const text = await res.text();
       clearTimeout(t);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
       let json;
       try { json = text ? JSON.parse(text) : {}; } catch { json = { _raw: text }; }
       if (!res.ok) {
@@ -124,8 +134,14 @@ async function request(path, body, { retries = 2, timeoutMs = 180000, method = '
       return json;
     } catch (e) {
       clearTimeout(t);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+      if (signal && signal.aborted) {
+        const ce = new Error('closerouter request cancelled');
+        ce.cancelled = true;
+        throw ce;
+      }
       lastErr = e;
-      if (e && (e.credits || e.auth || e.unsupported || e.modelUnavailable)) throw e;
+      if (e && (e.credits || e.auth || e.unsupported || e.modelUnavailable || e.cancelled)) throw e;
       // A call that ran into its timeout is not retried on the same model: a
       // hung GPT-6 Astra answer was re-sent with the full timeout up to three
       // times, holding one editor pass for minutes (job dg_4zIT9kouF). The
@@ -145,13 +161,13 @@ async function request(path, body, { retries = 2, timeoutMs = 180000, method = '
 // system: string | [{type:'text', text, cache_control?}]. The stable part of a
 // system prompt is worth marking cache_control:{type:'ephemeral'}: a job sends
 // the same house rules and brief on every batch.
-async function messages({ model, system, messages: msgs, maxTokens = 8000, temperature, tools, toolChoice, timeoutMs, retries = 2, thinking, effort }) {
+async function messages({ model, system, messages: msgs, maxTokens = 8000, temperature, tools, toolChoice, timeoutMs, retries = 2, thinking, effort, signal }) {
   const mdl = model || cfg.closerouter.models.text;
   if (modelOpen(mdl) || likelyDown()) {
     const e = new Error('closerouter circuit open: ' + mdl); e.breaker = true; throw e;
   }
   if (!isAnthropic(mdl)) {
-    return messagesViaResponses({ mdl, system, msgs, maxTokens, temperature, tools, toolChoice, timeoutMs, retries, effort });
+    return messagesViaResponses({ mdl, system, msgs, maxTokens, temperature, tools, toolChoice, timeoutMs, retries, effort, signal });
   }
   const body = { model: mdl, max_tokens: maxTokens, messages: msgs };
   if (system) body.system = system;
@@ -159,7 +175,7 @@ async function messages({ model, system, messages: msgs, maxTokens = 8000, tempe
   if (Array.isArray(tools) && tools.length) { body.tools = tools; if (toolChoice) body.tool_choice = toolChoice; }
   if (thinking && thinking.budget) body.thinking = { type: 'enabled', budget_tokens: thinking.budget };
   try {
-    const json = await request('/messages', body, { retries, timeoutMs: timeoutMs || 180000 });
+    const json = await request('/messages', body, { retries, timeoutMs: timeoutMs || 180000, signal });
     const parts = Array.isArray(json.content) ? json.content : [];
     const text = parts.filter(p => p && p.type === 'text').map(p => p.text || '').join('');
     const toolUse = parts.find(p => p && p.type === 'tool_use' && p.input && typeof p.input === 'object');
@@ -172,6 +188,7 @@ async function messages({ model, system, messages: msgs, maxTokens = 8000, tempe
 }
 
 function noteFailure(mdl, e) {
+  if (e && e.cancelled) return;
   if (!(e && (e.credits || e.auth))) noteModelFail(mdl);
   // A slow model (timeout) is not a gateway outage: the per-model breaker and
   // the backup chain handle it, the whole gateway must not fall back to kie.
@@ -232,7 +249,7 @@ function toResponsesToolChoice(choice) {
   return 'auto';
 }
 
-async function messagesViaResponses({ mdl, system, msgs, maxTokens, temperature, tools, toolChoice, timeoutMs, retries, effort }) {
+async function messagesViaResponses({ mdl, system, msgs, maxTokens, temperature, tools, toolChoice, timeoutMs, retries, effort, signal }) {
   const eff = effortFor(effort);
   const body = { model: mdl, stream: false, input: toResponsesInput(msgs), reasoning: { effort: eff }, max_output_tokens: outputBudget(maxTokens, eff) };
   const instructions = flattenSystem(system);
@@ -244,7 +261,7 @@ async function messagesViaResponses({ mdl, system, msgs, maxTokens, temperature,
     if (tc) body.tool_choice = tc;
   }
   try {
-    const json = await request('/responses', body, { retries, timeoutMs: timeoutMs || 240000 });
+    const json = await request('/responses', body, { retries, timeoutMs: timeoutMs || 240000, signal });
     const toolInput = extractFunctionCallJson(json);
     const cut = json && json.status === 'incomplete' && /max_output_tokens/i.test(String((json.incomplete_details && json.incomplete_details.reason) || ''));
     noteModelOk(mdl);
@@ -263,16 +280,16 @@ async function messagesViaResponses({ mdl, system, msgs, maxTokens, temperature,
 }
 
 // Forced single tool call -> typed JSON. Never throws for a "no tool" reply.
-async function messagesTool({ model, system, messages: msgs, toolName = 'emit', description = 'Return the structured result.', schema, maxTokens = 8000, temperature = 0, timeoutMs, retries, effort }) {
+async function messagesTool({ model, system, messages: msgs, toolName = 'emit', description = 'Return the structured result.', schema, maxTokens = 8000, temperature = 0, timeoutMs, retries, effort, signal }) {
   const tools = [{ name: toolName, description, input_schema: schema || { type: 'object', additionalProperties: true } }];
-  const r = await messages({ model, system, messages: msgs, maxTokens, temperature, tools, toolChoice: { type: 'tool', name: toolName }, timeoutMs, retries, effort });
+  const r = await messages({ model, system, messages: msgs, maxTokens, temperature, tools, toolChoice: { type: 'tool', name: toolName }, timeoutMs, retries, effort, signal });
   if (r.toolInput) return { obj: r.toolInput, via: 'tool', stopReason: r.stopReason, usage: r.usage, raw: r.raw, model: r.model };
   const obj = extractJson(r.text);
   return { obj: (obj && typeof obj === 'object') ? obj : null, via: obj ? 'text' : 'none', stopReason: r.stopReason, usage: r.usage, raw: r.raw, text: r.text, model: r.model };
 }
 
 // ---- OpenAI-style chat completions -------------------------------------------
-async function chat({ model, messages: msgs, maxTokens = 8000, temperature = 0, jsonMode = false, tools, toolChoice, reasoningEffort, timeoutMs, retries = 1 }) {
+async function chat({ model, messages: msgs, maxTokens = 8000, temperature = 0, jsonMode = false, tools, toolChoice, reasoningEffort, timeoutMs, retries = 1, signal }) {
   const mdl = model || cfg.closerouter.models.chatFallbacks[0];
   if (modelOpen(mdl) || likelyDown()) {
     const e = new Error('closerouter circuit open: ' + mdl); e.breaker = true; throw e;
@@ -283,7 +300,7 @@ async function chat({ model, messages: msgs, maxTokens = 8000, temperature = 0, 
   if (Array.isArray(tools) && tools.length) { body.tools = tools; if (toolChoice) body.tool_choice = toolChoice; }
   if (reasoningEffort) body.reasoning_effort = reasoningEffort;
   try {
-    const json = await request('/chat/completions', body, { retries, timeoutMs: timeoutMs || 240000 });
+    const json = await request('/chat/completions', body, { retries, timeoutMs: timeoutMs || 240000, signal });
     const choice = json && json.choices && json.choices[0];
     const message = (choice && choice.message) || {};
     let toolInput = null;
@@ -306,7 +323,7 @@ async function chatJson(args) {
 }
 
 // ---- OpenAI Responses (GPT with reasoning effort) -----------------------------
-async function responses({ model, instructions, input, effort = 'low', tools, toolChoice, timeoutMs, retries = 1 }) {
+async function responses({ model, instructions, input, effort = 'low', tools, toolChoice, timeoutMs, retries = 1, signal }) {
   const mdl = model || cfg.closerouter.models.gpt;
   if (modelOpen(mdl) || likelyDown()) {
     const e = new Error('closerouter circuit open: ' + mdl); e.breaker = true; throw e;
@@ -317,7 +334,7 @@ async function responses({ model, instructions, input, effort = 'low', tools, to
   if (Array.isArray(tools) && tools.length) body.tools = tools;
   if (toolChoice) body.tool_choice = toolChoice;
   try {
-    const json = await request('/responses', body, { retries, timeoutMs: timeoutMs || 300000 });
+    const json = await request('/responses', body, { retries, timeoutMs: timeoutMs || 300000, signal });
     noteModelOk(mdl);
     return { text: extractResponsesText(json), toolInput: extractFunctionCallJson(json), raw: json, usage: json.usage || null, model: mdl };
   } catch (e) {
@@ -326,9 +343,9 @@ async function responses({ model, instructions, input, effort = 'low', tools, to
   }
 }
 
-async function responsesTool({ model, instructions, input, toolName = 'emit', description = 'Return the structured result.', schema, effort, timeoutMs, retries }) {
+async function responsesTool({ model, instructions, input, toolName = 'emit', description = 'Return the structured result.', schema, effort, timeoutMs, retries, signal }) {
   const tools = [{ type: 'function', name: toolName, description, parameters: schema || { type: 'object' } }];
-  const r = await responses({ model, instructions, input, effort, tools, toolChoice: { type: 'function', name: toolName }, timeoutMs, retries });
+  const r = await responses({ model, instructions, input, effort, tools, toolChoice: { type: 'function', name: toolName }, timeoutMs, retries, signal });
   const obj = r.toolInput || extractJson(r.text);
   return { obj: (obj && typeof obj === 'object') ? obj : null, via: r.toolInput ? 'tool' : (obj ? 'text' : 'none'), text: r.text, raw: r.raw, usage: r.usage, model: r.model };
 }
@@ -370,13 +387,14 @@ async function checkBudget() {
   const keys = settings.getCloserouterKeys();
   if (!keys.length) return { ok: false, missing: true, message: 'Ключ closerouter.dev не задан — укажите его в «Настройках».' };
   let sawUnknown = false;
+  let sawAuth = false;
   let best = null;
   for (const key of keys) {
     let c = null;
     try { c = await getCredits({ key }); }
     catch (e) {
       if (e && e.credits) { markKeyExhausted(key); continue; }
-      if (e && e.auth) { markKeyExhausted(key); best = best == null ? 0 : best; continue; }
+      if (e && e.auth) { markKeyExhausted(key); sawAuth = true; continue; }
       sawUnknown = true; continue;
     }
     if (!c || c.remaining == null) { sawUnknown = true; continue; }
@@ -385,6 +403,11 @@ async function checkBudget() {
     if (best == null || c.remaining > best) best = c.remaining;
   }
   if (sawUnknown) return { ok: true, balance: null, unknown: true };
+  if (sawAuth) return {
+    ok: false, auth: true, balance: null,
+    message: 'closerouter.dev отклонил API-ключ: ключ недействителен или доступ запрещён. ' +
+      'Проверьте и замените ключ в «Настройках». Баланс по отклонённому ключу проверить нельзя.',
+  };
   return { ok: false, balance: best, message: creditsInsufficientMessage(best) };
 }
 

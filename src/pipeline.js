@@ -10,11 +10,14 @@ const { makeFileProcessor } = require('./extract');
 const { compareStructure } = require('./verify/structure');
 const { renderCheck, compareRenders } = require('./verify/render');
 const geoforms = require('./geoforms');
+const { resolveTranslationGeo } = require('./sourceCountry');
+const { MAP } = require('./util/lang');
 const ai = require('./ai');
 const verticalAgent = require('./agents/verticalAgent');
 const { verticalEnabled, scanVerticalResidue, enforceVerticalSignoff } = require('./vertical');
 const { applyDiscount, normalizePromoFree } = require('./discount');
-const { applyPriceConsistency, verifyPriceFiles, enforcePriceSignoff } = require('./priceConsistency');
+const { applyPriceConsistency, verifyPriceFiles, enforcePriceSignoff, FREE_WORD_RE, CURRENCY_RE } = require('./priceConsistency');
+const { isFreeOffer, discount100Label, capitalizeFirst, labelLike } = require('./freeOffer');
 const { adaptJsPromo } = require('./agents/jsPromo');
 const textAgent = require('./agents/textAgent');
 const controller = require('./agents/controller');
@@ -59,6 +62,15 @@ async function runJob(job) {
     jobsStore.setStatus(id, 'running');
     stopHeartbeat = jobsStore.startHeartbeat(id);
 
+    log(id, 'step', 'Распаковка архива…');
+    const siteRoot = extractZip(path.join(dir, 'upload.zip'), outDir);
+    job.siteRoot = siteRoot;
+    const detectCountry = job.params.country === 'auto';
+    Object.assign(job.params, resolveTranslationGeo(siteRoot, job.params));
+    if (detectCountry) {
+      log(id, 'step', `Страна по тексту: ${MAP[job.params.country].name}. Язык перевода: ${job.params.language}.`);
+    }
+
     // Provider preflight. Every localization step here is a model call; with an
     // empty balance they all come back as "the model said nothing" and the job
     // would spend an hour to hand back the source archive untouched. Costs no
@@ -75,10 +87,6 @@ async function runJob(job) {
       if (ib.missing) { log(id, 'warn', 'Ключ kie.ai не задан — картинки останутся без изменений (текст переводится полностью).'); job.params.translateImages = false; }
       else if (ib.ok === false) { log(id, 'warn', `На kie.ai нет кредитов${typeof ib.balance === 'number' ? ' (баланс ' + ib.balance.toFixed(2) + ')' : ''} — картинки останутся без изменений (текст переводится полностью).`); job.params.translateImages = false; }
     }
-
-    log(id, 'step', 'Распаковка архива…');
-    const siteRoot = extractZip(path.join(dir, 'upload.zip'), outDir);
-    job.siteRoot = siteRoot;
 
     // ---- 0.5 form-kit replacement (optional) ----
     // If the buyer asked to swap the lead form for a kit (door/wheel/medboxes),
@@ -182,6 +190,12 @@ async function runJob(job) {
       : 'План: базовый бриф (единый контекст недоступен — работаем как раньше)');
     const pricingMode = computePricingMode(job.params);
     brief.pricingMode = pricingMode;
+    if (pricingMode === 'free') {
+      // One phrase for every slot of the page; the site artifact's own price
+      // wording knows nothing about the price and would say "free".
+      brief.freeLabel = discount100Label(job.params, brief.localeRules);
+      brief.pricingWording = `${brief.freeLabel} (the product is offered with a 100% discount; never "free", never a price of 0)`;
+    }
     if (verticalBrief) brief.vertical = verticalBrief;
     if (brief.pageSummary) log(id, 'progress', `О чём страница: ${String(brief.pageSummary).slice(0, 220)}`);
     if (!brief.localeRules) brief.localeRules = {};
@@ -201,7 +215,7 @@ async function runJob(job) {
       const sourceForms = brief.formFactor.sourceProductForms || [];
       log(id, 'progress', `Форм-фактор: ${sourceForms.length ? sourceForms.join(', ') : 'исходный определён по контексту'} → ${brief.formFactor.targetProductForm || job.params.offerForm}`);
     }
-    log(id, 'progress', `Режим цены: ${pricingMode === 'free' ? 'БЕСПЛАТНО' : 'скидка'} · гео: ${brief.localeRules.countryNativeName || job.params.country}, тел ${brief.localeRules.phonePrefix || ''}`);
+    log(id, 'progress', `Режим цены: ${pricingMode === 'free' ? `скидка 100% («${brief.freeLabel}»)` : 'скидка'} · гео: ${brief.localeRules.countryNativeName || job.params.country}, тел ${brief.localeRules.phonePrefix || ''}`);
     if (brief.notes) log(id, 'progress', `Заметки к переводу: ${brief.notes}`);
     job.brief = brief;
 
@@ -401,21 +415,14 @@ async function runJob(job) {
       }
     }
 
-    // free-mode: kill leftover "with a discount" wording (contradicts a free offer)
+    // Free offer = "100% discount" wording (owner decision 2026-11-12). The old
+    // pass here did the opposite (turned "with a discount" into "free").
     if (pricingMode === 'free') {
       const lr = brief.localeRules || {};
-      const freeWord = (lr.freeWord || 'бесплатно').trim();
-      const phrases = (Array.isArray(lr.discountPhrases) ? lr.discountPhrases : [])
-        .map(s => String(s || '').trim()).filter(s => s.length >= 4).sort((a, b) => b.length - a.length);
-      if (phrases.length) {
-        let fhits = 0;
-        for (const gid of Object.keys(translations)) {
-          let v = translations[gid], changed = false;
-          for (const p of phrases) { const nv = v.replace(new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), (m) => m === m.toUpperCase() ? freeWord.toUpperCase() : freeWord); if (nv !== v) { v = nv; changed = true; } }
-          if (changed) { translations[gid] = v; fhits++; }
-        }
-        if (fhits) log(id, 'progress', `Free-режим: «со скидкой»→«${freeWord}» в ${fhits} фрагм.`);
-      }
+      const fr = applyFreeLabelToFragments(translations, brief.freeLabel, String(lr.freeWord || '').trim(), String(job.params.currency || '').trim());
+      if (fr.replaced) log(id, 'progress', `Скидка 100%: «бесплатно» / «0 ${job.params.currency || ''}» → «${brief.freeLabel}» в ${fr.replaced} фрагм.`);
+      report.freeWording = { label: brief.freeLabel, replaced: fr.replaced, residual: fr.residual.length, samples: fr.residual.slice(0, 10) };
+      if (fr.residual.length) log(id, 'warn', `Скидка 100%: в ${fr.residual.length} фрагм. осталось слово «бесплатно» внутри фразы, проверьте: ${fr.residual.slice(0, 3).map(s => '«' + s + '»').join(', ')}`);
     }
 
     // ---- 5. apply per file + deterministic structural gate + GPT QA ----
@@ -465,7 +472,10 @@ async function runJob(job) {
       log(id, 'progress', `GEO, финальная проверка: чисто (${report.geoPostflight.rules} правил)`);
     }
 
-    report.priceConsistency = verifyPriceFiles(finalRawText, job.params);
+    report.priceConsistency = verifyPriceFiles(finalRawText, {
+      ...job.params,
+      freeLabel: brief.pricingMode === 'free' ? brief.freeLabel : '',
+    });
     if (report.priceConsistency.unresolved) {
       log(id, 'warn', `Цены: осталось полей для проверки: ${report.priceConsistency.unresolved}.`);
     } else if (report.priceConsistency.checked) {
@@ -487,8 +497,10 @@ async function runJob(job) {
       const origTmp = path.join(dir, '_render_orig');
       try { fs.rmSync(origTmp, { recursive: true, force: true }); } catch { /* noop */ }
       const oroot = extractZip(path.join(dir, 'upload.zip'), origTmp);
-      const ro = await renderCheck(oroot, path.join(dir, 'render_orig.png'), { geo: job.params.country });
-      const rt = await renderCheck(siteRoot, path.join(dir, 'render_out.png'), { geo: job.params.country });
+      const [ro, rt] = await Promise.all([
+        renderCheck(oroot, path.join(dir, 'render_orig.png'), { geo: job.params.country }),
+        renderCheck(siteRoot, path.join(dir, 'render_out.png'), { geo: job.params.country }),
+      ]);
       renderVerdict = compareRenders(ro, rt, { formKit: !!job.params.formKit });
       try { fs.rmSync(origTmp, { recursive: true, force: true }); } catch { /* noop */ }
       if (renderVerdict.verdict === 'regression') {
@@ -887,6 +899,7 @@ async function applyAndVerifyFile(id, pf, translations, params, brief, backupDir
     const prices = applyPriceConsistency(applied.content, {
       ...params,
       currencyFormat: brief && brief.localeRules && brief.localeRules.currencyFormat,
+      freeLabel: brief && brief.pricingMode === 'free' ? brief.freeLabel : '',
     });
     // A file whose only finding is a `currency: 'руб.'` key has checked === 0;
     // the old guard skipped writing it, and the final verify then reported that
@@ -1298,11 +1311,37 @@ async function adaptInlineScriptsPromo(content, params, brief) {
 }
 
 function computePricingMode(params) {
-  const np = String(params.newPrice || '').trim().toLowerCase();
-  const disc = String(params.discount || '').trim();
-  const priceFree = np === '' || np === '0' || np === '0.0' || np === 'free' || np === 'бесплатно' || /^0[.,]0*$/.test(np);
-  const discFull = /(^|\D)100\s*%?/.test(disc);
-  return (priceFree || discFull) ? 'free' : 'discount';
+  return isFreeOffer(params) ? 'free' : 'discount';
+}
+
+// Free offer: a translated fragment that is ONLY the word "free" (a button, a
+// badge, a price cell: "Бесплатно", "ZA DARMO") or only "0 <currency>" becomes
+// the 100%-discount label. Inside a sentence the wording is the translator's
+// (told to say "100% discount"); a word swap there would break grammar, so
+// those are only counted for the report.
+function applyFreeLabelToFragments(translations, label, extraFreeWord, currencyCode) {
+  const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const words = [FREE_WORD_RE.source];
+  if (extraFreeWord && /\p{L}/u.test(extraFreeWord)) words.push(`(?<!\\p{L})${esc(extraFreeWord)}(?!\\p{L})`);
+  const freeRe = new RegExp(words.join('|'), 'iu');
+  const onlyFree = new RegExp(`^([\\s\\p{P}]*)(${words.join('|')})([\\s\\p{P}]*)$`, 'iu');
+  // "0 zł", "$0", "0,00 €", "0 PLN": a zero WITH a real currency next to it, so
+  // a timer's "00" or "0 days" is never touched.
+  const cur = `(?:${CURRENCY_RE.source}${currencyCode && /^[A-Za-z]{3}$/.test(currencyCode) ? '|' + esc(currencyCode) : ''})`;
+  const zero = '0+(?:[.,]0+)?';
+  const gap = '[\\s\\u00A0]*';
+  const onlyZero = new RegExp(`^([\\s\\p{P}]*)(?:${cur}${gap}${zero}|${zero}${gap}${cur})([\\s\\p{P}]*)$`, 'iu');
+  let replaced = 0;
+  const residual = [];
+  for (const gid of Object.keys(translations)) {
+    const v = String(translations[gid] || '');
+    let m = v.match(onlyFree);
+    if (m) { translations[gid] = m[1] + labelLike(m[2], label) + m[3]; replaced++; continue; }
+    m = v.match(onlyZero);
+    if (m) { translations[gid] = m[1] + capitalizeFirst(label) + m[2]; replaced++; continue; }
+    if (freeRe.test(v.replace(/<[^>]*>/g, ' '))) residual.push(v.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140));
+  }
+  return { replaced, residual };
 }
 
 const { dialCode } = require('./util/lang');
@@ -1570,6 +1609,7 @@ function collectReviewImages(allFiles, siteRoot) {
 
 module.exports = {
   runJob, enforceConsistency, verifyConsistency, isDesignBanner, adaptInlineScriptsPromo, collectVisibleText, repairBrandSpelling, cyrillicBrandSuffix,
+  computePricingMode, applyFreeLabelToFragments,
   // The image stage is shared with the "adapt the offer" service.
   processImages, loadOfferPhotos, collectReviewImages, buildReferenceBlob, isReferenced, adaptWordsReason,
 };

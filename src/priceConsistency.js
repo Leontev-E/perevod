@@ -1,5 +1,7 @@
 'use strict';
 
+const { capitalizeFirst, labelLike } = require('./freeOffer');
+
 // Deterministic price pass. It handles only semantic JS/PHP keys and HTML slots
 // whose attributes explicitly identify an old/current price. Other numbers are
 // never rewritten, and percentages are excluded from amount matching.
@@ -47,7 +49,7 @@ function showEntitySeparators(text) {
 }
 // `$` only counts as a currency when it is NOT the start of an identifier, so a
 // PHP/JS variable (`$price`, `$total`) is never mistaken for a dollar amount.
-const CURRENCY_RE = /(?:\$(?![A-Za-z_])|[€£¥₽₹₴₸₺₼₾]|USD|EUR|GBP|RUB|UAH|KZT|TRY|AZN|GEL|PLN|RON|CZK|HUF|BGN|MDL|UZS|INR|zł|Kč|Ft|lei|лв|руб\.?|грн\.?|сум|тенге|лей|лир(?:ы)?|манат(?:а)?)/iu;
+const CURRENCY_RE = /(?:\$(?![A-Za-z_])|[€£¥₽₹₴₸₺₼₾]|USD|EUR|GBP|RUB|UAH|KZT|KGS|TJS|TMT|BYN|AMD|RSD|ALL|BAM|MKD|TRY|AZN|GEL|PLN|RON|CZK|HUF|BGN|MDL|UZS|INR|zł|Kč|Ft|lei|лв|руб\.?|грн\.?|сум|сўм|сом(?:а|ов)?|сомон[ӣи]|тенге|лей|лир(?:ы)?|манат(?:а)?)/iu;
 const PRICE_NAME_RE = /(?:^|[-_])(?:price|cost|amount)(?:$|[-_])|(?:old|new|current|sale|regular|original|before|crossed)[-_]?(?:price|cost|amount)/i;
 // Anything whose value is produced at runtime: a PHP echo, a template variable,
 // a JS interpolation. A price slot filled by one of these has no literal amount
@@ -147,6 +149,52 @@ function replaceAmount(value, target, currency, { allowCurrency = false } = {}) 
 // gets for nothing ("~~Бепул~~ Бепул" shipped on job 1UiXlhFuqWFp).
 const FREE_WORD_RE = /(?<!\p{L})(?:free|gratis|gratuit\p{L}*|kostenlos|umsonst|gratuito|gratuita|бесплатн\p{L}*|безкоштовн\p{L}*|безплатн\p{L}*|бепул|bepul|тегін|tegin|акысыз|бесплатан|besplatn\p{L}*|za darmo|darmow\p{L}*|zdarma|zadarmo|ingyen\p{L}*|ücretsiz|pulsuz|უფასო|անվճար|δωρεάν|nemokam\p{L}*|bezmaksas|tasuta|ilmaiseksi|ilmainen|gratuitement|miễn phí|percuma)(?!\p{L})/iu;
 
+// Code that fills a slot at runtime (PHP echo, template variable, JS
+// interpolation). Unlike plain markup it carries the amount itself.
+const RUNTIME_CODE_RE = /<\?[\s\S]*?(?:\?>|$)|<%[\s\S]*?%>|\$\{[^}]*\}|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}/;
+const SEP = '[\\s\\u00A0\\u2009\\u202F\\uE000-\\uE006]*';
+// An amount with the currency written next to it, on either side: "0 zł", "$0", "0,00 €".
+const AMOUNT_WITH_CURRENCY_RE = new RegExp(`(?:(?:${CURRENCY_RE.source})${SEP})?(?:${NUMBER_RE.source})(?:${SEP}(?:${CURRENCY_RE.source}))?`, 'giu');
+const FREE_OR_AMOUNT_RE = new RegExp(`${AMOUNT_WITH_CURRENCY_RE.source}|${FREE_WORD_RE.source}`, 'giu');
+
+function escapeRe(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Free offer, VISIBLE current-price slot: the reader gets the "100% discount"
+// label instead of "0 zł" / "free" (owner decision 2026-11-12). Only text is
+// rewritten — every tag stays (the structural gate rolls back a removed
+// element), and a slot filled at runtime is left to the code that feeds it.
+function freeLabelSlot(value, label) {
+  const source = String(value);
+  if (RUNTIME_CODE_RE.test(source)) return { value: source, found: false, compliant: false, changed: false, dynamic: true };
+  const code = maskCode(source);
+  const body = hideEntitySeparators(code.masked);
+  const visible = body.replace(/\u0001CODE\d+\u0002/g, ' ');
+  if (new RegExp(escapeRe(label), 'iu').test(visible) || /100\s*[%٪]|[%٪]\s*100/.test(visible)) {
+    return { value: source, found: true, compliant: true, changed: false, dynamic: false };
+  }
+  const hasAmount = (visible.match(NUMBER_RE) || []).length > 0;
+  if (!hasAmount && !FREE_WORD_RE.test(visible)) {
+    // Words of its own and no amount: the translator's wording, nothing to fix.
+    const words = /\p{L}{2,}/u.test(visible);
+    return { value: source, found: words, compliant: words, changed: false, dynamic: false };
+  }
+  // Nothing but price furniture (amount, currency, "free", punctuation)?
+  const rest = visible.replace(FREE_OR_AMOUNT_RE, ' ').replace(new RegExp(CURRENCY_RE.source, 'giu'), ' ').replace(/[\s\p{P}\p{S}]/gu, '');
+  const priceOnly = rest === '';
+  let placed = false;
+  let out = body.replace(FREE_OR_AMOUNT_RE, (match) => {
+    if (placed) return priceOnly ? '' : match;
+    placed = true;
+    if (/\d/.test(match)) return priceOnly ? capitalizeFirst(label) : label;
+    return labelLike(match, label);
+  });
+  if (priceOnly) out = out.replace(new RegExp(CURRENCY_RE.source, 'giu'), '').replace(/[\s -]+(?=\u0001CODE\d+\u0002|$)/g, '');
+  const restored = code.restore(showEntitySeparators(out));
+  return { value: restored, found: true, compliant: false, changed: restored !== source, dynamic: false };
+}
+
 // The old price written the way this market writes prices: the locale's
 // example ("123 000 сўм") with the amount put in, else "<amount> <code>".
 function formatOldPrice(amount, params) {
@@ -240,6 +288,12 @@ function replaceHtmlElements(content, params, report, depth = 0) {
     const kind = names.map(kindForName).find(Boolean);
     if (!signal || !kind) return rebuilt;
     if (wrapsPriceElements(inner)) return rebuilt;           // container: children own the amounts
+    const freeLabel = clean(params.freeLabel);
+    if (kind === 'current' && freeLabel) {
+      const result = freeLabelSlot(innerOut, freeLabel);
+      noteSlot(report, kind, `${tag}:${signal}`.slice(0, 160), result);
+      return result.changed ? `<${tag}${attrs}>${result.value}</${tag}>` : rebuilt;
+    }
     const target = kind === 'current' ? current : old;
     if (!target) return rebuilt;
     if (kind === 'old' && !/\d/.test(innerOut.replace(/<[^>]*>/g, '')) && FREE_WORD_RE.test(innerOut.replace(/<[^>]*>/g, ' '))) {
@@ -271,7 +325,12 @@ function replacePriceInputs(content, params, report) {
       // A hidden price field is machine-read (it is posted to the CRM), so the
       // currency code belongs there too.
       const hidden = /type\s*=\s*['"]?hidden/i.test(tag);
-      const result = replaceAmount(value, target, currency, { allowCurrency: hidden });
+      // A free offer shows "100% discount" in a VISIBLE price field; a hidden
+      // one keeps the number the CRM expects.
+      const freeLabel = clean(params.freeLabel);
+      const result = kind === 'current' && freeLabel && !hidden
+        ? freeLabelSlot(value, freeLabel)
+        : replaceAmount(value, target, currency, { allowCurrency: hidden });
       noteSlot(report, kind, `input:${signal}`.slice(0, 160), result);
       return result.changed ? `${prefix}${quote}${result.value}${quote}` : full;
     });
@@ -324,4 +383,4 @@ function enforcePriceSignoff(signoff, report) {
   return out;
 }
 
-module.exports = { applyPriceConsistency, scanPriceResidues, verifyPriceFiles, enforcePriceSignoff, maskCode, wrapsPriceElements, numericValue, formatLike, formatOldPrice };
+module.exports = { applyPriceConsistency, scanPriceResidues, verifyPriceFiles, enforcePriceSignoff, maskCode, wrapsPriceElements, numericValue, formatLike, formatOldPrice, freeLabelSlot, FREE_WORD_RE, CURRENCY_RE };

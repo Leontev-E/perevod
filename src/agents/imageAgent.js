@@ -3,6 +3,7 @@
 // model), then rewrites it with GPT Image 2 (image-to-image), forcing the
 // result back to the ORIGINAL pixel dimensions and format so layout never shifts.
 const sharp = require('sharp');
+sharp.cache({ memory: 32, files: 10, items: 50 });
 const { langDirective } = require('../util/lang');
 const { formFactorDirective } = require('../formfactor');
 const { verticalDirective, verticalEnabled } = require('../vertical');
@@ -112,19 +113,19 @@ Return ONLY the JSON.`;
       schema: ANALYSIS_SCHEMA,
       model: 'vision',
       effort: 'low',
-      retries: 1,
-      timeoutMs: 180000,
+      retries: 0,
+      timeoutMs: 60000,
     });
     const normalized = normalizeImageAnalysis(visionObj);
     if (normalized) obj = normalized;
     else lastError = new Error('vision model returned invalid analysis JSON');
   } catch (error) {
     lastError = error;
+    if (error && (error.credits || error.auth)) throw error;
   }
 
-  // Second look on the Anthropic tier through the plain JSON route (kie path,
-  // or a closerouter vision hiccup).
-  const models = obj ? [] : ['text', 'strong'];
+  // One fallback on the text route if vision returned invalid JSON or failed transiently.
+  const models = obj ? [] : ['strong'];
   for (const model of models) {
     try {
       const result = await ai.claudeToolJson({
@@ -133,6 +134,9 @@ Return ONLY the JSON.`;
         toolName: 'image_analysis', description: 'Emit the image classification.', schema: ANALYSIS_SCHEMA,
         maxTokens: 700,
         temperature: 0,
+        retries: 0,
+        timeoutMs: 60000,
+        effort: 'low',
         model,
       });
       const normalized = normalizeImageAnalysis(result.obj);
@@ -287,7 +291,7 @@ fixLine(opts);
     : (redrawForTopic ? 'gpt-image-2(topic)' : (synthesizeFormPackage ? 'gpt-image-2(form-package)' : 'gpt-image-2')), resultUrl;
   try {
     const taskId = await ai.createImageTask({ prompt: instruction, inputUrls, aspectRatio: aspect, resolution: pickResolution(dims) });
-    const r = await ai.pollImageTask(taskId, { timeoutMs: 300000, intervalMs: 4000 });
+    const r = await ai.pollImageTask(taskId, { timeoutMs: 150000, intervalMs: 3500 });
     if (!r.urls || !r.urls.length) throw new Error('no result url');
     resultUrl = r.urls[0]; credits = r.credits || 0;
     resultBuf = await ai.downloadBuffer(resultUrl);
@@ -403,7 +407,7 @@ ${labels.length ? `IMAGE 1 carries these news/media labels, which must stay exac
   try {
     const r = await ai.visionJson({
       instructions: 'You are a strict visual quality inspector for localized landing-page images. Judge only what you see. Never refuse.',
-      prompt, images, schema: EDIT_CHECK_SCHEMA, model: 'vision', retries: 1, timeoutMs: 180000,
+      prompt, images, schema: EDIT_CHECK_SCHEMA, model: 'vision', effort: 'low', retries: 0, timeoutMs: 60000,
     });
     obj = r && r.obj;
   } catch { obj = null; }

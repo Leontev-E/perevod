@@ -20,6 +20,17 @@ const { langDirective } = require('../util/lang');
 const { formFactorDirective } = require('../formfactor');
 const { verticalDirective } = require('../vertical');
 const { isRefusal } = require('../refusal');
+const { discount100Label } = require('../freeOffer');
+
+// Free offer (price 0 or 100% off): the reader is told the product comes with a
+// 100% discount — never that it is free and never that it costs 0 (owner
+// decision 2026-11-12). The phrase is fixed per language so every tier and
+// every batch writes the same words.
+function freePricingDirective(params, brief) {
+  const b = brief || {};
+  const label = b.freeLabel || discount100Label(params, b.localeRules);
+  return `PRICING: the product is offered with a 100% DISCOUNT (its current price is ${params.newPrice || 0}). Present it as a 100% discount; in ${langDirective(params)} write it as «${label}» (inflect it naturally inside a sentence, e.g. "order now with a 100% discount"). NEVER call the product free / gratis / at no cost / free of charge, and NEVER write its price as 0 or "0 ${params.currency || ''}". If the source says the product is free, shows a CURRENT price, or a partial discount, rewrite it as this 100% discount. The crossed-out OLD price (the "was" price) stays a price: write it as ${params.oldPrice} ${params.currency} in the local format. Leave "free" that is not about the product price as it is (e.g. free delivery).`;
+}
 
 function batchLimits() {
   // The kie-only path keeps the small batches its flaky endpoint was tuned for.
@@ -70,7 +81,7 @@ pageContextLine(b),
 formFactorDirective(params, b),
 verticalDirective(params, b),
 free
-  ? `PRICING: this is a FREE giveaway (price "${params.newPrice}", ${params.discount} off). Use natural free wording; do NOT say the user pays and do NOT contradictorily mix "free" with "discount". If the source shows the CURRENT price or a partial discount, convert it to free wording. The crossed-out OLD price (the "was" price) stays a price: write it as ${params.oldPrice} ${params.currency} in the local format — it is the value the reader gets for free.`
+  ? freePricingDirective(params, b)
   : `PRICING: current price "${params.newPrice}" ${params.currency}; old/crossed-out "${params.oldPrice}" ${params.currency}; discount "${params.discount}". Apply wherever a price/discount appears. IMPORTANT: if the source presents the product as free / gratis / "100%" / "0" cost, you MUST convert that to this PAID promo — write "${params.newPrice} ${params.currency}" and "${params.discount}" off; never keep "free"/"gratis"/"100%"/"0" for the product price.`,
 geoDirective(params, brief),
 `LANGUAGE: output must be 100% in ${langDirective(params)}. Never leave text in the source language or any third language.`,
@@ -200,7 +211,7 @@ function fallbackPrompt(batch, params, brief) {
     `Product name: replace old name(s) ${JSON.stringify(b.sourceOfferNames || [])} with "${params.offerName}" everywhere; never keep or literally translate the old name.\n` +
     (formFactorDirective(params, b) ? formFactorDirective(params, b) + '\n' : '') +
     (verticalDirective(params, b) ? verticalDirective(params, b) + '\n' : '') +
-    (free ? `Pricing: FREE giveaway (price ${params.newPrice}); use free wording, no "discount".\n`
+    (free ? `${freePricingDirective(params, b)}\n`
       : `Pricing: now ${params.newPrice} ${params.currency}, was ${params.oldPrice} ${params.currency}, ${params.discount} off.\n`) +
     geoDirective(params, brief) + `\nOutput 100% in ${langDirective(params)}.\n` +
     (hints ? hints + '\n' : '') +
@@ -239,7 +250,7 @@ async function callChatModel(model, batch, params, brief) {
   const hints = relevantHintsLine(batch, brief);
   const user =
 `Translate every "text" into natural ${langDirective(params)} for ${params.country}. Render the product as "${params.offerName}"${(b.sourceOfferNames && b.sourceOfferNames.length) ? ` (replacing old name(s) ${JSON.stringify(b.sourceOfferNames)})` : ''}. ` +
-`${b.pricingMode === 'free' ? 'The product is offered at no cost.' : `Price ${params.newPrice} ${params.currency}.`} Output 100% ${langDirective(params)}. Preserve KIEPHP<n>ENDK, {vars}, HTML, URLs.\n` +
+`${b.pricingMode === 'free' ? freePricingDirective(params, b) : `Price ${params.newPrice} ${params.currency}.`} Output 100% ${langDirective(params)}. Preserve KIEPHP<n>ENDK, {vars}, HTML, URLs.\n` +
 (pageContextLine(b) ? pageContextLine(b) + '\n' : '') +
 geoDirective(params, brief) + '\n' +
 (formFactorDirective(params, b) ? formFactorDirective(params, b) + '\n' : '') +
@@ -258,7 +269,7 @@ function singleSysNeutral(params, brief) {
   return `Translate the user's single text fragment into natural ${langDirective(params)} for ${params.country}, as a native copywriter would phrase it. Return ONLY the translated text via the tool — no quotes, no notes, no commentary. ` +
     `Render the product as "${params.offerName}"${(b.sourceOfferNames && b.sourceOfferNames.length) ? ` (replacing "${b.sourceOfferNames.join('", "')}")` : ''}. ` +
     `${formFactorDirective(params, b)} ${verticalDirective(params, b)} ` +
-    `${b.pricingMode === 'free' ? 'If pricing is mentioned, it is free of charge.' : ''} ` +
+    `${b.pricingMode === 'free' ? freePricingDirective(params, b) : ''} ` +
     `${geoDirective(params, brief)} ` +
     `Keep any KIEPHP<digits>ENDK tokens, {vars}, %s, HTML tags/entities and URLs exactly.`;
 }
@@ -426,4 +437,4 @@ async function retranslateFlagged(units, params, brief, reason) {
   return translations;
 }
 
-module.exports = { translateUnits, retranslateFlagged, systemPrompt, makeBatches, relevantHintsLine, geoDirective, pageContextLine, batchLimits, TRANSLATIONS_SCHEMA };
+module.exports = { translateUnits, retranslateFlagged, systemPrompt, makeBatches, relevantHintsLine, geoDirective, pageContextLine, batchLimits, TRANSLATIONS_SCHEMA, freePricingDirective, fallbackPrompt };

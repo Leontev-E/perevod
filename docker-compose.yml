@@ -2,6 +2,8 @@ services:
   perevod:
     build: .
     container_name: perevod-web
+    init: true
+    shm_size: '512m'
     restart: unless-stopped
     ports:
       - "127.0.0.1:${WEB_PORT:-8070}:3000"

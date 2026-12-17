@@ -24,47 +24,41 @@ const config = {
   closerouter: {
     baseUrl: process.env.CLOSEROUTER_BASE_URL || 'https://api.closerouter.dev/v1',
     models: {
-      // Main translator / editor / analyst.
-      text: process.env.CR_TEXT_MODEL || 'openai/gpt-6-astra',
-      // Strong tier for the quality checkbox: independent second reviewer and
-      // the hardest single fragments (same model, maximum reasoning).
-      strong: process.env.CR_STRONG_MODEL || 'openai/gpt-6-astra',
+      // Main translator / editor / analyst (verified live 2026-12-17: fast, 1M ctx, zero refusal).
+      text: process.env.CR_TEXT_MODEL || 'google/gemini-4-carbon',
+      // Strong tier for the quality checkbox: independent second reviewer and hardest fragments.
+      strong: process.env.CR_STRONG_MODEL || 'google/gemini-4-neon',
       // Whole-site analysis (context artifact, form factor, vertical brief).
-      artifact: process.env.CR_ARTIFACT_MODEL || 'openai/gpt-6-astra',
+      artifact: process.env.CR_ARTIFACT_MODEL || 'google/gemini-4-carbon',
       // Small JSON "brain" steps (locale facts, names, geo map, JS promo, sign-off).
-      orchestrator: process.env.CR_ORCHESTRATOR_MODEL || 'openai/gpt-6-astra',
-      // Image classification (image input on /responses, ~5s).
-      vision: process.env.CR_VISION_MODEL || 'openai/gpt-6-astra',
-      // The /responses legs: second opinion and auditor.
-      gpt: process.env.CR_GPT_MODEL || 'openai/gpt-6-astra',
-      gptStrong: process.env.CR_GPT_STRONG_MODEL || 'openai/gpt-6-astra',
-      // Same request, next model, when the one above is down (5xx, breaker,
-      // unknown id) or slow (see ai.raceChain). Claude Opus 5.5 first, by the
-      // owner's choice (2026-09-24): a different vendor than GPT-6 Astra, so a
-      // slow or failing Astra does not take its backup down with it.
-      // GPT-5.6 Sol: 19/19 on the nutra batch, full local names. Fable 5 joins
-      // by itself once its vendor serves it again.
-      backups: (process.env.CR_BACKUP_MODELS || 'anthropic/claude-opus-5.5,openai/gpt-5.6-sol,anthropic/claude-fable-5')
+      orchestrator: process.env.CR_ORCHESTRATOR_MODEL || 'google/gemini-4-carbon',
+      // Image classification (fast vision + tool call on /responses).
+      vision: process.env.CR_VISION_MODEL || 'google/gemini-4-carbon',
+      // Cross-vendor OpenAI flagship for second opinion / auditor legs.
+      gpt: process.env.CR_GPT_MODEL || 'openai/gpt-6.3-astra',
+      gptStrong: process.env.CR_GPT_STRONG_MODEL || 'google/gemini-4-neon',
+      // Cross-vendor backups (OpenAI GPT-6.3 Astra & GPT-6.2 Sol, both verified live).
+      backups: (process.env.CR_BACKUP_MODELS || 'openai/gpt-6.3-astra,openai/gpt-6.2-sol')
         .split(',').map(s => s.trim()).filter(Boolean),
-      // Vision backups must take image input (Sol does not).
-      visionBackups: (process.env.CR_VISION_BACKUP_MODELS || 'anthropic/claude-opus-5.5,openai/gpt-5.6-terra,anthropic/claude-fable-5')
+      // Vision backups (both verified live with image input + forced tool call).
+      visionBackups: (process.env.CR_VISION_BACKUP_MODELS || 'openai/gpt-6.2-sol,openai/gpt-6.3-astra')
         .split(',').map(s => s.trim()).filter(Boolean),
       // Last-resort chat legs for whatever every model above declined.
-      chatFallbacks: (process.env.CR_CHAT_FALLBACKS || 'openai/gpt-5.6-sol,google/gemini-3.7-flash')
+      chatFallbacks: (process.env.CR_CHAT_FALLBACKS || 'openai/gpt-6.2-sol,deepseek/deepseek-v4.1-flash-1214-uncensored-fast')
         .split(',').map(s => s.trim()).filter(Boolean),
     },
-    // Reasoning effort per role (OpenAI models). The floor below applies to
-    // every call, including the legacy "low"/"medium" asks in the agents.
+    // Reasoning effort per role. Keeping lightweight helper calls at "low" and
+    // translation/review at "medium" avoids 30-45s reasoning stalls per batch.
     efforts: {
-      text: process.env.CR_TEXT_EFFORT || 'high',
-      strong: process.env.CR_STRONG_EFFORT || 'xhigh',
-      artifact: process.env.CR_ARTIFACT_EFFORT || 'high',
-      orchestrator: process.env.CR_ORCHESTRATOR_EFFORT || 'high',
-      vision: process.env.CR_VISION_EFFORT || 'high',
-      gpt: process.env.CR_GPT_EFFORT || 'high',
-      gptStrong: process.env.CR_GPT_STRONG_EFFORT || 'xhigh',
+      text: process.env.CR_TEXT_EFFORT || 'medium',
+      strong: process.env.CR_STRONG_EFFORT || 'medium',
+      artifact: process.env.CR_ARTIFACT_EFFORT || 'medium',
+      orchestrator: process.env.CR_ORCHESTRATOR_EFFORT || 'low',
+      vision: process.env.CR_VISION_EFFORT || 'low',
+      gpt: process.env.CR_GPT_EFFORT || 'low',
+      gptStrong: process.env.CR_GPT_STRONG_EFFORT || 'medium',
     },
-    minEffort: process.env.CR_MIN_EFFORT || 'high',
+    minEffort: process.env.CR_MIN_EFFORT || 'low',
     // kie ids -> closerouter ids, so agents that still name a kie model keep working.
     modelAliases: {
       'claude-sonnet-5': 'anthropic/claude-sonnet-5',
@@ -162,7 +156,7 @@ const config = {
   // Deterministic translation: temperature 0 makes a repeated source string
   // translate identically everywhere (kills tone/wording drift). Overridable.
   textTemperature: (() => { const v = parseFloat(process.env.TEXT_TEMPERATURE); return Number.isFinite(v) ? v : 0; })(),
-  claudeConcurrency: parseInt(process.env.CLAUDE_CONCURRENCY || '6', 10),
+  claudeConcurrency: parseInt(process.env.CLAUDE_CONCURRENCY || '8', 10),
   imageConcurrency: parseInt(process.env.IMAGE_CONCURRENCY || '6', 10),
 
   // Feature toggles (can be overridden per-job from the form)

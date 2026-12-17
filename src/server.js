@@ -15,7 +15,6 @@ const ai = require('./ai');
 const kie = require('./kie');
 const closerouter = require('./closerouter');
 const { stripPhpSafe } = require('./extract/mask');
-const { defaultsFor } = require('./util/lang');
 const { parseUploadParams } = require('./uploadParams');
 const { parseShortenParams } = require('./shortenParams');
 const { parseAdaptParams } = require('./adaptParams');
@@ -106,14 +105,23 @@ app.get('/logout', (req, res) => { res.clearCookie('auth'); res.redirect('/login
 
 // Account balance for the page banners. Cached briefly so opening pages never
 // turns into a call per request, and a probe failure just hides the banner.
-const balanceCache = { at: 0, value: null };
+const balanceCache = { at: 0, value: null, inflight: null };
+function refreshBalance() {
+  if (balanceCache.inflight) return balanceCache.inflight;
+  balanceCache.inflight = ai.getBalance({ timeoutMs: 4000 })
+    .then(v => { balanceCache.value = v; balanceCache.at = Date.now(); return v; })
+    .catch(() => { balanceCache.at = Date.now(); return balanceCache.value; })
+    .finally(() => { balanceCache.inflight = null; });
+  return balanceCache.inflight;
+}
 async function cachedBalance() {
   if (!settings.hasTextProvider()) return null;
-  if (Date.now() - balanceCache.at < 60000) return balanceCache.value;
-  try { balanceCache.value = await ai.getBalance({ timeoutMs: 8000 }); }
-  catch { balanceCache.value = null; }
-  balanceCache.at = Date.now();
-  return balanceCache.value;
+  const age = Date.now() - balanceCache.at;
+  if (balanceCache.at > 0 && age < 180000) return balanceCache.value;
+  const pending = refreshBalance();
+  // Stale-while-revalidate: never block page render for 8 seconds.
+  if (balanceCache.at > 0) return balanceCache.value;
+  return Promise.race([pending, new Promise(r => setTimeout(() => r(balanceCache.value), 1200))]);
 }
 function pageState(balance) {
   return { hasKey: settings.hasTextProvider(), balance, provider: ai.textProvider(), hasImageKey: settings.hasKieKey() };
@@ -161,6 +169,7 @@ app.post('/upload', requireAuth, uploadFields, async (req, res) => {
     return res.status(400).type('text').send(String(error.message || error));
   }
   const params = parseUploadParams(req.body);
+  if (!params.language) return res.status(400).type('text').send('Укажите язык перевода.');
   const job = jobsStore.createJob(params);
   const jd = jobsStore.jobDir(job.id);
   fs.writeFileSync(path.join(jd, 'upload.zip'), archive.buffer);
@@ -223,14 +232,38 @@ app.get('/events/:id', requireAuth, (req, res) => {
   if (!job) return res.status(404).end();
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   res.flushHeaders();
-  const send = (ev) => res.write('data: ' + JSON.stringify(ev) + '\n\n');
-  for (const ev of job.events) send(ev);                       // replay history
-  if ((job.status === 'done' || job.status === 'review') && job.result) {
+  let closed = false;
+  let unsub = () => {};
+  let hb = null;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (hb) clearInterval(hb);
+    unsub();
+  };
+  const send = (ev) => {
+    if (closed) return;
+    try {
+      const idLine = ev && ev.seq != null ? ('id: ' + ev.seq + '\n') : '';
+      res.write(idLine + 'data: ' + JSON.stringify(ev) + '\n\n');
+    } catch { cleanup(); }
+  };
+  const lastId = parseInt(String(req.headers['last-event-id'] || ''), 10);
+  const hasLastId = Number.isFinite(lastId) && lastId > 0;
+  for (let i = 0; i < job.events.length; i++) {
+    const ev = job.events[i];
+    const seq = ev && ev.seq != null ? ev.seq : (i + 1);
+    if (!hasLastId || seq > lastId) send(ev);
+  }
+  if ((job.status === 'done' || job.status === 'review') && job.result && !job.events.some(e => e && e.type === 'done' && e.result)) {
     send({ type: 'done', msg: job.status === 'review' ? 'Нужна проверка' : 'Готово', result: job.result });
   }
-  const unsub = jobsStore.subscribe(job.id, send);
-  const hb = setInterval(() => res.write(': hb\n\n'), 20000);
-  req.on('close', () => { clearInterval(hb); unsub(); });
+  unsub = jobsStore.subscribe(job.id, send);
+  hb = setInterval(() => {
+    if (closed) return;
+    try { res.write(': hb\n\n'); } catch { cleanup(); }
+  }, 20000);
+  req.on('close', cleanup);
 });
 
 // ---- download ----

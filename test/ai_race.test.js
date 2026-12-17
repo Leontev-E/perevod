@@ -1,7 +1,7 @@
 'use strict';
 
-// The model chain races a slow primary with its backup (Claude Opus 5.5 first,
-// then the rest), and a gateway 504 is a slow model, not a retry.
+// The model chain races a slow primary with cross-vendor backups, aborts losing
+// hedged requests when a winner settles, and hands over on 504 or transient 403.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -17,24 +17,27 @@ const ai = require('../src/ai');
 
 const wait = (ms, value) => new Promise(resolve => setTimeout(() => resolve(value), ms));
 
-test('Claude Opus 5.5 is the first backup for text and for pictures', () => {
-  assert.deepEqual(ai.modelChain('gptStrong', 'gpt').slice(0, 2), ['openai/gpt-6-astra', 'anthropic/claude-opus-5.5']);
-  assert.deepEqual(ai.modelChain('text', 'text').slice(0, 2), ['openai/gpt-6-astra', 'anthropic/claude-opus-5.5']);
-  assert.deepEqual(ai.modelChain('vision', 'vision').slice(0, 2), ['openai/gpt-6-astra', 'anthropic/claude-opus-5.5']);
-  assert.equal(ai.hedgeFor(150000), 75000);
-  assert.equal(ai.hedgeFor(20000), 30000);
-  assert.equal(ai.hedgeFor(600000), 120000);
+test('cross-vendor model chains and hedge thresholds match config', () => {
+  assert.deepEqual(ai.modelChain('gptStrong', 'gpt').slice(0, 2), [cfg.closerouter.models.gptStrong, cfg.closerouter.models.backups[0]]);
+  assert.deepEqual(ai.modelChain('text', 'text').slice(0, 2), [cfg.closerouter.models.text, cfg.closerouter.models.backups[0]]);
+  assert.deepEqual(ai.modelChain('vision', 'vision').slice(0, 2), [cfg.closerouter.models.vision, cfg.closerouter.models.visionBackups[0]]);
+  assert.equal(ai.hedgeFor(150000), 67500);
+  assert.equal(ai.hedgeFor(20000), 25000);
+  assert.equal(ai.hedgeFor(600000), 90000);
 });
 
-test('a slow primary is joined by the backup, and the first usable answer wins', async () => {
+test('a slow primary is joined by the backup, the first usable answer wins, and the loser is aborted', async () => {
   const started = [];
+  const aborted = [];
   const t0 = Date.now();
-  const r = await ai.raceChain(['a', 'b', 'c'], async (m) => {
+  const r = await ai.raceChain(['a', 'b', 'c'], async (m, signal) => {
     started.push(m);
+    if (signal) signal.addEventListener('abort', () => aborted.push(m));
     return m === 'a' ? wait(500, { m }) : wait(10, { m });
   }, { hedgeAfterMs: 40 });
   assert.equal(r.out.m, 'b');
   assert.deepEqual(started, ['a', 'b'], 'never more than two at a time');
+  assert.deepEqual(aborted, ['a'], 'losing hedged request is aborted');
   assert.ok(Date.now() - t0 < 300);
 });
 
@@ -56,24 +59,47 @@ function reply(status, body, contentType = 'application/json') {
   return { ok: status < 400, status, headers: { get: () => contentType }, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)) };
 }
 
-test('a gateway 504 goes to the backup at once, and the GPT route reaches Claude Opus 5.5 on /messages', { concurrency: false }, async () => {
+test('a gateway 504 goes to the backup at once without retrying the primary', { concurrency: false }, async () => {
   const previousFetch = global.fetch;
   const prevKeys = settings.getCloserouterKeys();
   const calls = [];
   global.fetch = async (url, options) => {
     const body = JSON.parse(options.body);
-    calls.push({ url, model: body.model, system: body.system, toolChoice: body.tool_choice });
-    if (body.model === 'openai/gpt-6-astra') return reply(504, '<!DOCTYPE html><title>Error 504</title>', 'text/html');
-    return reply(200, { content: [{ type: 'tool_use', name: 'emit', input: { ok: body.model } }], stop_reason: 'tool_use' });
+    calls.push({ url, model: body.model, instructions: body.instructions, toolChoice: body.tool_choice });
+    if (body.model === cfg.closerouter.models.gptStrong) return reply(504, '<!DOCTYPE html><title>Error 504</title>', 'text/html');
+    return reply(200, { status: 'completed', output: [{ type: 'function_call', name: 'emit', arguments: JSON.stringify({ ok: body.model }) }] });
   };
   settings.setCloserouterKeys(['closerouter_x']);
   try {
     const r = await ai.gptToolJson({ instructions: 'Translate.', input: 'Szia', toolName: 'emit', schema: { type: 'object' }, model: 'gptStrong', retries: 1 });
-    assert.deepEqual(r.obj, { ok: 'anthropic/claude-opus-5.5' });
-    assert.deepEqual(calls.map(c => c.model), ['openai/gpt-6-astra', 'anthropic/claude-opus-5.5'], 'the 504 is not retried on Astra');
-    assert.match(calls[1].url, /\/messages$/);
-    assert.deepEqual(calls[1].toolChoice, { type: 'tool', name: 'emit' });
-    assert.match(JSON.stringify(calls[1].system), /Translate\./);
+    assert.deepEqual(r.obj, { ok: cfg.closerouter.models.backups[0] });
+    assert.deepEqual(calls.map(c => c.model), [cfg.closerouter.models.gptStrong, cfg.closerouter.models.backups[0]], '504 is not retried on primary');
+    assert.match(calls[1].url, /\/responses$/);
+    assert.deepEqual(calls[1].toolChoice, { type: 'function', name: 'emit' });
+    assert.match(String(calls[1].instructions), /Translate\./);
+  } finally {
+    global.fetch = previousFetch;
+    settings.setCloserouterKeys(prevKeys);
+  }
+});
+
+test('transient HTTP 403 temporarily unavailable moves to backup instead of failing auth', { concurrency: false }, async () => {
+  const previousFetch = global.fetch;
+  const prevKeys = settings.getCloserouterKeys();
+  const calls = [];
+  global.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push(body.model);
+    if (body.model === cfg.closerouter.models.text) {
+      return reply(403, { error: { message: 'The provider is temporarily unavailable. Retry shortly.' } });
+    }
+    return reply(200, { status: 'completed', output: [{ type: 'function_call', name: 'emit', arguments: JSON.stringify({ ok: body.model }) }] });
+  };
+  settings.setCloserouterKeys(['closerouter_x']);
+  try {
+    const r = await ai.claudeToolJson({ system: 'Translate.', messages: [{ role: 'user', content: 'Hi' }], toolName: 'emit', schema: { type: 'object' }, model: 'text', retries: 1 });
+    assert.deepEqual(r.obj, { ok: cfg.closerouter.models.backups[0] });
+    assert.deepEqual(calls, [cfg.closerouter.models.text, cfg.closerouter.models.backups[0]]);
   } finally {
     global.fetch = previousFetch;
     settings.setCloserouterKeys(prevKeys);

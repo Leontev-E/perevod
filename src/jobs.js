@@ -14,7 +14,7 @@ const buses = new Map();       // id -> EventEmitter
 // per-job directory tree (uploads, originals, result.zip, render screenshots)
 // grow without bound across a long-running single-tenant deployment. Active
 // (queued/running) jobs are never evicted.
-const MAX_JOBS_IN_MEMORY = parseInt(process.env.MAX_JOBS_IN_MEMORY || '50', 10);
+const MAX_JOBS_IN_MEMORY = parseInt(process.env.MAX_JOBS_IN_MEMORY || '20', 10);
 const JOBS_TTL_HOURS = parseInt(process.env.JOBS_TTL_HOURS || '72', 10);
 const GC_INTERVAL_MS = parseInt(process.env.JOBS_GC_INTERVAL_MS || String(6 * 3600 * 1000), 10); // 6h
 const ACTIVE = new Set(['queued', 'running']);
@@ -28,7 +28,7 @@ function createJob(params) {
   const job = {
     id, status: 'queued', params,
     createdAt: Date.now(), updatedAt: Date.now(),
-    events: [], stats: {}, result: null, error: null
+    eventSeq: 0, events: [], stats: {}, result: null, error: null
   };
   jobs.set(id, job);
   buses.set(id, new EventEmitter());
@@ -54,7 +54,9 @@ function persist(job) {
 function emit(id, event) {
   const job = jobs.get(id);
   if (!job) return;
-  const ev = Object.assign({ t: Date.now() }, event);
+  const seq = (typeof job.eventSeq === 'number' ? job.eventSeq : job.events.length) + 1;
+  job.eventSeq = seq;
+  const ev = Object.assign({ t: Date.now(), seq }, event);
   job.events.push(ev);
   if (job.events.length > 2000) job.events.splice(0, job.events.length - 2000);
   job.updatedAt = Date.now();

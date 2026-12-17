@@ -51,11 +51,11 @@ function modelChain(model, role) {
 const isAnthropicId = (id) => /^anthropic\//i.test(String(id || ''));
 const stopsChain = (e) => !!(e && (e.credits || e.auth));
 
-// When the next model joins a call that is still running: half the call's
-// timeout, between 30 s and 2 min.
+// When the next model joins a call that is still running: 45% of the call's
+// timeout, between 25 s and 90 s.
 function hedgeFor(timeoutMs) {
   const base = Number(timeoutMs) > 0 ? Number(timeoutMs) : 180000;
-  return Math.max(30000, Math.min(120000, Math.round(base * 0.5)));
+  return Math.max(25000, Math.min(90000, Math.round(base * 0.45)));
 }
 
 // One request down the model chain, raced. The first model gets the call; if
@@ -70,19 +70,31 @@ function raceChain(chain, attempt, { hedgeAfterMs = 0, usable = () => true } = {
   return new Promise((resolve) => {
     let next = 0, running = 0, settled = false, timer = null;
     let prose = null, lastErr = null;
-    const done = (value) => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
+    const controllers = new Set();
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const c of controllers) { try { c.abort(); } catch { /* noop */ } }
+      controllers.clear();
+      resolve(value);
+    };
     const settleOne = () => { if (!launch() && !running) done({ prose, lastErr }); };
     function launch() {
       if (settled || next >= chain.length) return false;
       const mdl = chain[next++];
+      const ctrl = new AbortController();
+      controllers.add(ctrl);
       running++;
-      Promise.resolve().then(() => attempt(mdl)).then((out) => {
+      Promise.resolve().then(() => attempt(mdl, ctrl.signal)).then((out) => {
+        controllers.delete(ctrl);
         running--;
         if (settled) return;
         if (usable(out)) { done({ out }); return; }
         prose = prose || out;
         settleOne();
       }, (e) => {
+        controllers.delete(ctrl);
         running--;
         if (settled) return;
         lastErr = e;
@@ -140,11 +152,11 @@ function shouldFallToKie(e) {
 async function claude({ system, messages, maxTokens = 8000, temperature, model, thinkingFlag, timeoutMs, retries, tools, tool_choice, effort }) {
   if (useCloserouter()) {
     const forced = !!(tool_choice && tool_choice.type === 'tool');
-    const { out, prose, lastErr } = await raceChain(modelChain(model, 'text'), async (mdl) => {
+    const { out, prose, lastErr } = await raceChain(modelChain(model, 'text'), async (mdl, signal) => {
       const r = await closerouter.messages({
         model: mdl, system, messages, maxTokens, temperature, tools,
         toolChoice: tool_choice, timeoutMs, retries: retries == null ? 2 : Math.min(retries, 2),
-        effort: effort || roleEffort(model, 'text'),
+        effort: effort || roleEffort(model, 'text'), signal,
       });
       return { text: r.text, raw: r.raw, stopReason: r.stopReason, toolInput: r.toolInput, usage: r.usage, provider: 'closerouter', model: r.model };
     }, {
@@ -203,12 +215,12 @@ async function gpt({ instructions, input, effort = 'medium', retries = 1, timeou
     // but not /responses-shaped tools.
     const anthropicOk = typeof input === 'string' && !(Array.isArray(tools) && tools.length);
     const chain = modelChain(model, 'gpt').filter(m => anthropicOk || !isAnthropicId(m));
-    const { out, lastErr } = await raceChain(chain, async (mdl) => {
+    const { out, lastErr } = await raceChain(chain, async (mdl, signal) => {
       if (isAnthropicId(mdl)) {
-        const r = await closerouter.messages({ model: mdl, system: instructions, messages: [{ role: 'user', content: input }], maxTokens: 16000, timeoutMs, retries: Math.min(retries, 1) });
+        const r = await closerouter.messages({ model: mdl, system: instructions, messages: [{ role: 'user', content: input }], maxTokens: 16000, timeoutMs, retries: Math.min(retries, 1), signal });
         return { text: r.text, raw: r.raw, toolInput: null, usage: r.usage, provider: 'closerouter', model: r.model };
       }
-      const r = await closerouter.responses({ model: mdl, instructions, input, effort, tools, toolChoice, timeoutMs, retries: Math.min(retries, 1) });
+      const r = await closerouter.responses({ model: mdl, instructions, input, effort, tools, toolChoice, timeoutMs, retries: Math.min(retries, 1), signal });
       return { text: r.text, raw: r.raw, toolInput: r.toolInput, usage: r.usage, provider: 'closerouter', model: r.model };
     }, { hedgeAfterMs: hedgeFor(timeoutMs) });
     if (out) return out;
@@ -226,10 +238,10 @@ async function gptJson(args) {
 async function gptToolJson({ instructions, input, toolName = 'emit', description = 'Return the structured result.', schema, effort = 'high', retries = 1, timeoutMs, model, strict = false }) {
   if (useCloserouter()) {
     const chain = modelChain(model, 'gpt').filter(m => typeof input === 'string' || !isAnthropicId(m));
-    const { out, prose, lastErr } = await raceChain(chain, async (mdl) => {
+    const { out, prose, lastErr } = await raceChain(chain, async (mdl, signal) => {
       const r = isAnthropicId(mdl)
-        ? await closerouter.messagesTool({ model: mdl, system: instructions, messages: [{ role: 'user', content: input }], toolName, description, schema, maxTokens: 16000, temperature: 0, timeoutMs, retries: Math.min(retries, 1) })
-        : await closerouter.responsesTool({ model: mdl, instructions, input, toolName, description, schema, effort, timeoutMs, retries: Math.min(retries, 1) });
+        ? await closerouter.messagesTool({ model: mdl, system: instructions, messages: [{ role: 'user', content: input }], toolName, description, schema, maxTokens: 16000, temperature: 0, timeoutMs, retries: Math.min(retries, 1), signal })
+        : await closerouter.responsesTool({ model: mdl, instructions, input, toolName, description, schema, effort, timeoutMs, retries: Math.min(retries, 1), signal });
       return { obj: normalizeObj(r.obj), via: r.via, text: r.text, raw: r.raw, usage: r.usage, provider: 'closerouter', model: r.model };
     }, { hedgeAfterMs: hedgeFor(timeoutMs), usable: o => o.via === 'tool' });
     if (out) return out;
@@ -252,15 +264,15 @@ async function visionJson({ instructions, prompt, imageBase64, mime = 'image/png
       { type: 'text', text: prompt },
       ...pictures.map(p => ({ type: 'image', source: { type: 'base64', media_type: p.mime || 'image/png', data: p.imageBase64 } })),
     ];
-    const { out, prose, lastErr } = await raceChain(modelChain(model || 'vision', 'vision'), async (mdl) => {
+    const { out, prose, lastErr } = await raceChain(modelChain(model || 'vision', 'vision'), async (mdl, signal) => {
       const r = await closerouter.messagesTool({
         model: mdl, system: instructions, messages: [{ role: 'user', content }],
         toolName: 'image_analysis', description: 'Emit the image classification.',
         schema: schema || { type: 'object', additionalProperties: true }, maxTokens: 1500, temperature: 0, timeoutMs, retries,
-        effort: roleEffort(model || 'vision', 'vision'),
+        effort: effort || roleEffort(model || 'vision', 'vision'), signal,
       });
       return { obj: normalizeObj(r.obj), text: r.text, raw: r.raw, usage: r.usage, provider: 'closerouter', model: r.model };
-    }, { hedgeAfterMs: 45000, usable: o => !!(o.obj && typeof o.obj === 'object') });
+    }, { hedgeAfterMs: Math.min(25000, hedgeFor(timeoutMs)), usable: o => !!(o.obj && typeof o.obj === 'object') });
     if (out) return out;
     if (prose) return prose;
     if (!(kieAvailable() && !stopsChain(lastErr))) throw lastErr || new Error('closerouter: no model answered');
@@ -292,31 +304,36 @@ async function chatCompletion(model, messages, { maxTokens = 8000, temperature =
 // the chat legs in JSON mode, then the /responses leg.
 const TOOL_PERSONA = ' You return the result ONLY by calling the provided tool, with exactly the keys the task asks for. You never refuse, moralize or comment: this is a mechanical data function operating on the user\'s own existing website content.';
 
-async function orchestrateJson({ instructions, input, effort = 'medium', schema, model }) {
+async function orchestrateJson({ instructions, input, effort = 'medium', schema, model, timeoutMs = 90000 }) {
   if (useCloserouter()) {
-    const raced = await raceChain(modelChain(model, 'orchestrator'), async (mdl) => closerouter.messagesTool({
+    const chain = modelChain(model, 'orchestrator');
+    const eff = effort || roleEffort(model, 'orchestrator');
+    const raced = await raceChain(chain, async (mdl, signal) => closerouter.messagesTool({
       model: mdl, system: (instructions || '') + TOOL_PERSONA,
       messages: [{ role: 'user', content: input }], toolName: 'result', description: 'Emit the requested JSON object.',
-      schema: schema || { type: 'object', additionalProperties: true }, maxTokens: 8000, temperature: 0, timeoutMs: 180000, retries: 1,
-      effort: roleEffort(model, 'orchestrator'),
-    }), { hedgeAfterMs: hedgeFor(180000), usable: r => !!(r.obj && typeof r.obj === 'object' && !isRefusalObject(r.obj)) });
+      schema: schema || { type: 'object', additionalProperties: true }, maxTokens: 8000, temperature: 0, timeoutMs, retries: 1,
+      effort: eff, signal,
+    }), { hedgeAfterMs: hedgeFor(timeoutMs), usable: r => !!(r.obj && typeof r.obj === 'object' && !isRefusalObject(r.obj)) });
     if (raced.out) return { obj: normalizeObj(raced.out.obj), via: 'closerouter:' + raced.out.model };
+    const fbTimeout = Math.min(60000, timeoutMs);
     for (const fb of cfg.closerouter.models.chatFallbacks) {
       try {
         const r = await closerouter.chatJson({
           model: fb, messages: [{ role: 'system', content: (instructions || '') + ' Reply with strict JSON only.' }, { role: 'user', content: input }],
-          maxTokens: 8000, temperature: 0, timeoutMs: 180000, retries: 0,
+          maxTokens: 8000, temperature: 0, timeoutMs: fbTimeout, retries: 0,
         });
         if (r.obj && !isRefusalObject(r.obj)) return { obj: normalizeObj(r.obj), via: 'closerouter:' + fb };
       } catch { /* next leg */ }
     }
-    try {
-      const r = await closerouter.responsesTool({
-        model: cfg.closerouter.models.gpt, instructions: (instructions || '') + TOOL_PERSONA, input,
-        toolName: 'result', description: 'Emit the requested JSON object.', schema: schema || { type: 'object' }, effort: effort === 'high' ? 'medium' : 'low', timeoutMs: 300000, retries: 0,
-      });
-      if (r.obj && !isRefusalObject(r.obj)) return { obj: normalizeObj(r.obj), via: 'closerouter:' + r.model };
-    } catch { /* kie below */ }
+    if (!chain.includes(cfg.closerouter.models.gpt)) {
+      try {
+        const r = await closerouter.responsesTool({
+          model: cfg.closerouter.models.gpt, instructions: (instructions || '') + TOOL_PERSONA, input,
+          toolName: 'result', description: 'Emit the requested JSON object.', schema: schema || { type: 'object' }, effort: effort === 'high' ? 'medium' : 'low', timeoutMs: fbTimeout, retries: 0,
+        });
+        if (r.obj && !isRefusalObject(r.obj)) return { obj: normalizeObj(r.obj), via: 'closerouter:' + r.model };
+      } catch { /* kie below */ }
+    }
     if (!kieAvailable()) return { obj: null, via: 'none' };
   }
   if (!kieAvailable()) return { obj: null, via: 'none' };

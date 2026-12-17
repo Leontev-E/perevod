@@ -8,12 +8,34 @@ const cfg = require('./config');
 
 const FILE = path.join(cfg.dataDir, 'lessons.json');
 
+// Free offers are worded as a "100% discount" since 2026-11-12 (owner decision).
+const FREE_RULE = 'If the offer is free (price 0 or 100% off), present it as a 100% DISCOUNT in the target language (e.g. "скидка 100%", "rabat 100%"); never call the product free and never show its price as 0.';
+const FREE_PERCENT_RULE = 'Free-mode: a 100% discount value and its "%" can live in SEPARATE nodes (e.g. <span>100</span>%). Keep both: the value stays 100 and the "%" stays.';
+// Rules a past version seeded into the data file that a later decision
+// replaced. The data file wins over SEED, so they are swapped on every read.
+const SUPERSEDED = {
+  'If the offer is free (price 0 or 100% off), never mix "free" with "discount/paid" wording; say it is free.': FREE_RULE,
+  'Free-mode: a discount value and its "%" can live in SEPARATE nodes (e.g. <span>100</span>%). When the number becomes the free word, never leave an orphan "%" ("free%") — strip the trailing "%".': FREE_PERCENT_RULE,
+};
+
+function migrate(list) {
+  const seen = new Set();
+  const out = [];
+  for (const l of list) {
+    const rule = Object.prototype.hasOwnProperty.call(SUPERSEDED, l.rule) ? SUPERSEDED[l.rule] : l.rule;
+    if (seen.has(rule)) continue;
+    seen.add(rule);
+    out.push(rule === l.rule ? l : { ...l, rule });
+  }
+  return out;
+}
+
 const SEED = [
   { scope: 'text', rule: 'The product/brand is renamed to the offer name. Never keep the source brand and never translate it into a descriptive phrase; use the offer name verbatim.' },
   { scope: 'text', rule: 'Localize ALL personal names, cities, country and phone codes to the target GEO. Use ONE consistent localized name for a recurring person (e.g. a doctor named in the header and in the dialogue must get the same localized name everywhere).' },
-  { scope: 'text', rule: 'If the offer is free (price 0 or 100% off), never mix "free" with "discount/paid" wording; say it is free.' },
+  { scope: 'text', rule: FREE_RULE },
   { scope: 'text', rule: 'Make pricing consistent with the chosen params in BOTH directions: if the SOURCE is free/gratis/100%/0 but paid price+discount are set, convert it to that paid promo; never leave leftover "free/gratis/100%/0" for the product price.' },
-  { scope: 'text', rule: 'Free-mode: a discount value and its "%" can live in SEPARATE nodes (e.g. <span>100</span>%). When the number becomes the free word, never leave an orphan "%" ("free%") — strip the trailing "%".' },
+  { scope: 'text', rule: FREE_PERCENT_RULE },
   { scope: 'text', rule: 'Localize a recurring person to ONE consistent name across header, chat and reviews (do not give the same doctor two different localized names).' },
   { scope: 'text', rule: 'Never translate CSS classes, ids, selectors, JS keys, event names, URLs or file names — only human-readable copy.' },
   { scope: 'image', rule: 'Keep review/lifestyle photos alive: edit the brand on the real photo (or composite the new package in); never replace a living photo with a flat studio pack. Do not touch badges, seals, icons, first-aid symbols or portraits without a product.' },
@@ -40,7 +62,7 @@ const SEED = [
 ];
 
 function load() {
-  try { const a = JSON.parse(fs.readFileSync(FILE, 'utf8')); if (Array.isArray(a) && a.length) return a; } catch { /* seed */ }
+  try { const a = JSON.parse(fs.readFileSync(FILE, 'utf8')); if (Array.isArray(a) && a.length) return migrate(a); } catch { /* seed */ }
   return SEED;
 }
 
@@ -53,7 +75,7 @@ function promptBlock(scope) {
 
 function add(scope, rule) {
   try {
-    const cur = (() => { try { return JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch { return SEED.slice(); } })();
+    const cur = migrate((() => { try { return JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch { return SEED.slice(); } })());
     if (cur.some(l => l.rule === rule)) return false;
     cur.push({ scope: scope || 'all', rule, added: new Date().toISOString().slice(0, 10) });
     fs.mkdirSync(path.dirname(FILE), { recursive: true });
@@ -62,4 +84,4 @@ function add(scope, rule) {
   } catch { return false; }
 }
 
-module.exports = { load, promptBlock, add, SEED, FILE };
+module.exports = { load, promptBlock, add, SEED, FILE, migrate, FREE_RULE };

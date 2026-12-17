@@ -505,12 +505,13 @@ async function createImageTask({ prompt, inputUrls, aspectRatio = 'auto', resolu
   return taskId;
 }
 
-async function pollImageTask(taskId, { timeoutMs = 240000, intervalMs = 4000 } = {}) {
-  const deadline = Date.now() + timeoutMs;
+async function pollImageTask(taskId, { timeoutMs = 150000, intervalMs = 3500 } = {}) {
+  const started = Date.now();
+  const deadline = started + timeoutMs;
   while (Date.now() < deadline) {
     const json = await fetchJson(`${cfg.kie.recordInfoUrl}?taskId=${encodeURIComponent(taskId)}`, {
       method: 'GET', headers: authHeaders({ 'User-Agent': cfg.kie.userAgent })
-    }, { retries: 3, timeoutMs: 60000 });
+    }, { retries: 2, timeoutMs: 30000 });
     const d = (json && json.data) || {};
     const state = d.state || d.status;
     if (state === 'success') {
@@ -521,7 +522,8 @@ async function pollImageTask(taskId, { timeoutMs = 240000, intervalMs = 4000 } =
     if (state === 'fail' || state === 'failed' || state === 'error') {
       throw new Error(`image task failed: ${d.failMsg || d.failCode || 'unknown'}`);
     }
-    await sleep(intervalMs);
+    const elapsed = Date.now() - started;
+    await sleep(elapsed < 30000 ? Math.min(2000, intervalMs) : intervalMs);
   }
   throw new Error('image task timeout ' + taskId);
 }
@@ -535,7 +537,7 @@ async function grokEditImage({ prompt, inputUrl }) {
   }, { retries: 2, timeoutMs: 120000 });
   const taskId = json && json.data && (json.data.taskId || json.data.recordId);
   if (!taskId) throw new Error('grok: no taskId ' + JSON.stringify(json).slice(0, 200));
-  const r = await pollImageTask(taskId, { timeoutMs: 300000, intervalMs: 4000 });
+  const r = await pollImageTask(taskId, { timeoutMs: 120000, intervalMs: 3500 });
   if (!r.urls || !r.urls.length) throw new Error('grok: no result url');
   return { url: r.urls[0], credits: r.credits };
 }
@@ -563,7 +565,7 @@ async function editImageFallback(model, { prompt, inputUrl, inputUrls, aspectRat
   }, { retries: 2, timeoutMs: 120000 });
   const taskId = json && json.data && (json.data.taskId || json.data.recordId);
   if (!taskId) throw new Error(model + ': no taskId ' + JSON.stringify(json).slice(0, 160));
-  const r = await pollImageTask(taskId, { timeoutMs: 300000, intervalMs: 4000 });
+  const r = await pollImageTask(taskId, { timeoutMs: 120000, intervalMs: 3500 });
   if (!r.urls || !r.urls.length) throw new Error(model + ': no result url');
   return { url: r.urls[0], credits: r.credits, via: model };
 }

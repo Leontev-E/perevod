@@ -2,7 +2,12 @@
 // Server-rendered pages. Modern light "3D / glassmorphism" look: soft aurora
 // gradient backdrop with floating blurred orbs (mouse-parallax), frosted glass
 // cards that float on layered shadows, gradient glowing buttons, 3D-tilt logo.
-const { MAP, LANGUAGES } = require('./util/lang');
+const { MAP, LANGUAGES, langCode } = require('./util/lang');
+const languageNames = new Intl.DisplayNames(['ru'], { type: 'language', fallback: 'none' });
+const englishRegions = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' });
+const extraLanguageNames = { Kyrgyz: 'Киргизский', Tajik: 'Таджикский', Urdu: 'Урду', Bengali: 'Бенгальский', Sinhala: 'Сингальский', Nepali: 'Непальский', Khmer: 'Кхмерский', Burmese: 'Бирманский' };
+const EXTRA_COUNTRY_ALIASES = { KG: 'Киргизия Кыргызская Республика Kirghizia', US: 'USA Америка' };
+const EXTRA_LANGUAGE_ALIASES = { Kyrgyz: 'кыргызский кыргызча кыргыз тили kirghiz ky' };
 
 const FONTS = `<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">`;
 
@@ -17,14 +22,13 @@ const CSS = `
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;color:var(--ink);font:16px/1.55 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
-background:radial-gradient(60vw 55vh at 82% -12%,rgba(139,92,246,.30),transparent 60%),radial-gradient(52vw 48vh at -12% 18%,rgba(6,182,212,.24),transparent 60%),radial-gradient(58vw 55vh at 50% 122%,rgba(236,72,153,.22),transparent 60%),var(--bg);background-attachment:fixed;min-height:100vh;overflow-x:hidden}
-.orbw{position:fixed;z-index:0;pointer-events:none;will-change:transform;transition:transform .35s cubic-bezier(.2,.6,.2,1)}
+background:radial-gradient(60vw 55vh at 82% -12%,rgba(139,92,246,.30),transparent 60%),radial-gradient(52vw 48vh at -12% 18%,rgba(6,182,212,.24),transparent 60%),radial-gradient(58vw 55vh at 50% 122%,rgba(236,72,153,.22),transparent 60%),var(--bg);min-height:100vh;overflow-x:hidden}
+.orbw{position:fixed;z-index:0;pointer-events:none}
 #ow1{top:-140px;right:-90px}#ow2{bottom:-160px;left:-110px}#ow3{top:42%;left:56%}
-.orb{border-radius:50%;filter:blur(64px);opacity:.5;animation:float 10s ease-in-out infinite}
+.orb{border-radius:50%;filter:blur(40px);opacity:.45}
 .o1{width:440px;height:440px;background:radial-gradient(circle at 32% 30%,#8b5cf6,#6366f1 70%)}
-.o2{width:380px;height:380px;background:radial-gradient(circle at 32% 30%,#22d3ee,#3b82f6 70%);animation-duration:12s}
-.o3{width:320px;height:320px;background:radial-gradient(circle at 32% 30%,#f472b6,#f43f5e 70%);animation-duration:14s}
-@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-26px)}}
+.o2{width:380px;height:380px;background:radial-gradient(circle at 32% 30%,#22d3ee,#3b82f6 70%)}
+.o3{width:320px;height:320px;background:radial-gradient(circle at 32% 30%,#f472b6,#f43f5e 70%)}
 .wrap{position:relative;z-index:1;max-width:940px;margin:0 auto;padding:26px 18px 76px}
 a{color:#6d5cf6;text-decoration:none;font-weight:600}a:hover{color:#8b5cf6}
 h1,h2,.disp{font-family:"Space Grotesk",Inter,system-ui,sans-serif;letter-spacing:-.02em;line-height:1.04;margin:0}
@@ -88,18 +92,50 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:rgba(139,92,24
 input[type=range]{width:100%;accent-color:#7c5cf6}
 .range-value{display:inline-flex;min-width:54px;justify-content:center;padding:5px 10px;border-radius:999px;background:rgba(139,92,246,.12);color:#5b52e6;font-weight:700}
 @media(max-width:640px){.grid3{grid-template-columns:1fr}.card{padding:22px;border-radius:20px}}
-@media(max-width:640px){.mode-grid{grid-template-columns:1fr}.service-tabs{width:100%}.service-tabs a{flex:1;justify-content:center}}
+@media(max-width:640px){.mode-grid{grid-template-columns:1fr}.service-tabs{width:100%}.service-tabs a{flex:1;min-width:0;min-height:44px;justify-content:center;padding:6px 3px;white-space:normal;text-align:center;font-size:12px}}
+.locale-panel{min-width:0;margin:22px 0 18px;padding:16px;border:1px solid #dbdaf1;border-radius:18px;background:#f7f6ff}
+.locale-panel legend{padding:0 8px;color:#38316b;font-size:14px;font-weight:700}
+.locale-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.locale-grid .field{margin:0;min-width:0}
+.locale-grid .hint{color:#565c76}
+.locale-trigger,.locale-option,.locale-close{font:inherit;color:inherit;cursor:pointer}
+.locale-trigger{display:flex;align-items:center;gap:12px;width:100%;min-height:56px;padding:9px 14px;text-align:left;border:1px solid #a8a5c4;border-radius:12px;background:#fff}
+.locale-trigger[hidden],.locale-search-clear[hidden]{display:none}
+.locale-trigger:hover,.locale-close:hover{background:#f0eeff;border-color:#7564be}
+.locale-trigger[aria-invalid=true]{border-color:#a82442}
+.locale-trigger::after{content:"";flex:none;width:7px;height:7px;margin-left:auto;border:solid #605781;border-width:0 2px 2px 0;transform:rotate(45deg) translateY(-2px)}
+.locale-mark{display:grid;place-items:center;flex:none;min-width:34px;height:30px;padding:0 5px;border-radius:7px;background:#eeeaff;color:#463487;font-size:11px;font-weight:700;letter-spacing:.04em}
+.locale-value{overflow-wrap:anywhere;font-size:15px;font-weight:650}
+.locale-value.empty{color:#595d74}
+.locale-error{color:#a82442;font-size:13px;margin:0}.locale-error:not(:empty){margin-top:6px}
+.locale-dialog{width:min(480px,calc(100% - 24px));max-height:calc(92dvh - 12px);margin:min(8dvh,64px) auto auto;overflow:auto;overscroll-behavior:contain;padding:18px;border:1px solid #dbdaf1;border-radius:20px;background:#fff;color:var(--ink);box-shadow:0 24px 64px #25145c40}
+.locale-dialog[open]{display:flex;flex-direction:column}
+.locale-dialog::backdrop{background:#21183e70}
+.locale-dialog-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.locale-dialog-header h2{margin:0;line-height:1.18}
+.locale-close{display:grid;place-items:center;flex:none;min-width:44px;min-height:44px;padding:0;border:1px solid #dbdaf1;border-radius:10px;background:#f7f6ff;font-size:24px;line-height:1}
+.locale-search-row{display:flex;gap:8px}
+.locale-search-row input[type=text]{min-width:0;min-height:46px;border:1px solid #a8a5c4;background:#fff;font-size:16px}
+.locale-search-row input::placeholder{color:#656881}
+.locale-status{font-size:13px;color:#565c76;margin:10px 0 6px;min-height:20px}
+.locale-results{margin:0;padding:3px;list-style:none;overflow:auto;overscroll-behavior:contain;min-height:50px;max-height:min(45dvh,22rem);scroll-padding:3px}
+.locale-option{display:flex;align-items:center;gap:10px;width:100%;min-height:48px;padding:8px 10px;border:0;border-bottom:1px solid #eeedf4;border-radius:8px;background:#fff;text-align:left;overflow-wrap:anywhere}
+.locale-option:hover{background:#f7f6ff}
+.locale-option[aria-current=true]{background:#eeeaff;color:#403078;font-weight:700}
+.locale-option strong{font-weight:650}
+.locale-option small{display:block;color:#565c76;font-size:12px}
+.locale-check{margin-left:auto;color:#463487}
+.locale-trigger:focus-visible,.locale-close:focus-visible,.locale-option:focus-visible,.locale-search-row input:focus-visible{outline:2px solid #5940a6;outline-offset:1px}
+@media(max-width:640px){.locale-grid{grid-template-columns:1fr}.locale-panel{padding:12px}.locale-dialog{padding:14px}}
 @media(prefers-reduced-motion:reduce){.orb{animation:none}.orbw{transition:none}}
 `;
 
 const PARALLAX = `<script>
 (function(){var rm=matchMedia('(prefers-reduced-motion:reduce)').matches;if(rm)return;
-var ows=[['ow1',34],['ow2',-26],['ow3',20]].map(function(a){return{el:document.getElementById(a[0]),k:a[1]};});
-var logo=document.getElementById('heroLogo');
-addEventListener('mousemove',function(e){var cx=e.clientX/innerWidth-.5,cy=e.clientY/innerHeight-.5;
-ows.forEach(function(o){if(o.el)o.el.style.transform='translate('+(cx*o.k).toFixed(1)+'px,'+(cy*o.k).toFixed(1)+'px)';});
-if(logo)logo.style.transform='perspective(520px) rotateX('+(cy*-15).toFixed(1)+'deg) rotateY('+(cx*15).toFixed(1)+'deg)';});
-addEventListener('mouseleave',function(){if(logo)logo.style.transform='';});})();
+var logo=document.getElementById('heroLogo');if(!logo)return;
+var raf=0,cx=0,cy=0;
+addEventListener('mousemove',function(e){cx=e.clientX/innerWidth-.5;cy=e.clientY/innerHeight-.5;if(!raf){raf=requestAnimationFrame(function(){raf=0;logo.style.transform='perspective(520px) rotateX('+(cy*-12).toFixed(1)+'deg) rotateY('+(cx*12).toFixed(1)+'deg)';});}},{passive:true});
+addEventListener('mouseleave',function(){logo.style.transform='';});})();
 </script>`;
 
 function layout(title, body, opts) {
@@ -202,11 +238,34 @@ function formFactorField(idPrefix, { required = false } = {}) {
   </div>`;
 }
 
-function optionList(selected) {
+function optionList(selected, includeEnglishName = false) {
   return Object.keys(MAP)
     .sort((a, b) => MAP[a].name.localeCompare(MAP[b].name, 'ru'))
-    .map(cc => `<option value="${cc}"${cc === selected ? ' selected' : ''}>${esc(MAP[cc].name)} (${cc})</option>`)
+    .map(cc => {
+      const alias = [englishRegions.of(cc) || '', EXTRA_COUNTRY_ALIASES[cc] || ''].filter(Boolean).join(' ');
+      return `<option value="${cc}"${includeEnglishName ? ` data-alias="${esc(alias)}"` : ''}${cc === selected ? ' selected' : ''}>${esc(MAP[cc].name)} (${cc})</option>`;
+    })
     .join('');
+}
+
+function languageLabel(language) {
+  const code = langCode(language);
+  const label = extraLanguageNames[language] || (code && languageNames.of(code)) || language;
+  return label[0].toLocaleUpperCase('ru') + label.slice(1);
+}
+
+function languageOption(language) {
+  const code = langCode(language);
+  const native = code ? new Intl.DisplayNames([code], { type: 'language' }).of(code) : '';
+  const alias = EXTRA_LANGUAGE_ALIASES[language] || '';
+  return `<option value="${esc(language)}" label="${esc(languageLabel(language))}" data-code="${code}" data-native="${esc(native)}"${alias ? ` data-alias="${esc(alias)}"` : ''}>`;
+}
+
+function localeTrigger(field) {
+  return `<button type="button" class="locale-trigger" id="${field}-trigger" hidden aria-haspopup="dialog"
+    aria-controls="locale-picker" aria-labelledby="${field}-label ${field}-value" aria-describedby="${field}-hint">
+    <span class="locale-mark" aria-hidden="true"></span><span class="locale-value" id="${field}-value"></span>
+  </button>`;
 }
 
 function uploadPage(opts) {
@@ -217,22 +276,36 @@ function uploadPage(opts) {
 <form method="post" action="/upload" enctype="multipart/form-data" id="f">
   <div class="field">
     <label>Лендинг (.zip)</label>
-    <div class="drop" id="drop"><input type="file" name="archive" id="file" accept=".zip" required style="display:none">
+    <div class="drop" id="drop"><input type="file" name="archive" id="file" accept=".zip" style="display:none">
       <div id="dropmsg" class="disp" style="font-size:19px;font-weight:600;color:var(--ink)">Перетащите ZIP сюда</div>
       <div style="margin-top:6px">или <a href="#" id="pick">выберите файл</a></div></div>
     <span class="hint">Загрузите архив целиком. Файлы api.php, error.php, success.php и папки success/ error/ не трогаем — это рабочая механика лендинга.</span>
   </div>
+  <fieldset class="locale-panel">
+    <legend>Страна и язык</legend>
+    <div class="locale-grid">
+      <div class="field">
+        <label for="country" id="country-label">Страна (ГЕО)</label>
+        <select name="country" id="country" aria-describedby="country-hint"><option value="auto" data-alias="авто автоматически auto">По тексту лендинга</option>${optionList(undefined, true)}</select>
+        ${localeTrigger('country')}
+        <span class="hint" id="country-hint">Определим по тексту, если в нём явно указана одна страна.</span>
+      </div>
+      <div class="field">
+        <label for="language" id="language-label">Язык перевода</label>
+        <input type="text" name="language" id="language" list="langs" placeholder="Выберите или введите язык" required autocomplete="off" aria-describedby="language-hint">
+        ${localeTrigger('language')}
+        <datalist id="langs">${LANGUAGES.map(languageOption).join('')}</datalist>
+        <span class="hint" id="language-hint">Выбирается независимо от страны.</span>
+        <p class="locale-error" id="language-error" aria-live="polite"></p>
+      </div>
+    </div>
+  </fieldset>
   <div class="grid3">
-    <div class="field"><label>Страна (ГЕО)</label><select name="country" id="country">${optionList('ES')}</select></div>
-    <div class="field"><label>Язык</label><input type="text" name="language" id="language" list="langs" placeholder="Spanish" required autocomplete="off">
-      <datalist id="langs">${LANGUAGES.map(l => `<option value="${esc(l)}">`).join('')}</datalist></div>
-    <div class="field"><label>Валюта</label><input type="text" name="currency" id="currency" placeholder="EUR" required></div>
-  </div>
-  <div class="grid3">
-    <div class="field"><label>Алфавит</label>
+    <div class="field"><label for="currency">Валюта</label><input type="text" name="currency" id="currency" placeholder="По стране"></div>
+    <div class="field"><label for="script">Алфавит</label>
       <select name="script" id="script"><option value="auto">Авто (как принято в языке)</option><option value="cyrillic">Кириллица</option><option value="latin">Латиница</option><option value="arabic">Арабская вязь</option></select>
-      <span class="hint">Если у языка их несколько — узбекский, казахский, сербский…</span></div>
-    <div class="field" style="grid-column:span 2"><label>Название оффера</label><input type="text" name="offerName" placeholder="Например: ArtroFlex" required>
+      <span class="hint">Если у языка их несколько: узбекский, казахский, сербский…</span></div>
+    <div class="field"><label for="offer-name">Название оффера</label><input type="text" name="offerName" id="offer-name" placeholder="Например: ArtroFlex" required>
       <span class="hint">Как назвать продукт в переводе — подставим везде: в текст, формы и на картинки.</span></div>
   </div>
   ${formFactorField('tr')}
@@ -246,7 +319,7 @@ function uploadPage(opts) {
     <input type="file" name="offerPhotos" accept="image/*" multiple>
     <span class="hint">Реальные фото нового продукта — ими заменим товар на лендинге (баннеры с текстом переводим отдельно). Без них продуктовые фото останутся как есть.</span>
   </div>
-  ${verticalSection('tr', 'затем всё переводится под выбранное ГЕО')}
+  ${verticalSection('tr', 'затем всё переводится на выбранный язык')}
   <div class="field"><label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="translateImages" checked style="width:auto;height:18px"> Переводить и адаптировать картинки</label></div>
   <div class="field"><label class="row" style="font-weight:600;font-size:14px;color:var(--ink)"><input type="checkbox" name="qualityMode" style="width:auto;height:18px"> Максимальное качество: вторая вычитка сильной моделью (дольше и дороже)</label>
     <span class="hint">Перевод и первую редакторскую вычитку носителем языка делаем всегда; здесь добавляется независимая вторая вычитка каждого файла.</span></div>
@@ -263,22 +336,39 @@ function uploadPage(opts) {
     </div>
   </div>
   <button class="btn big" type="submit" id="go">Перевести лендинг →</button>
-  <div class="note">Дальше всё в фоне: распакуем, переведём под ГЕО, адаптируем картинки и цены, соберём готовый ZIP. Прогресс — на следующем экране.</div>
+  <div class="note">Дальше всё в фоне: переведём на выбранный язык, адаптируем под страну и соберём готовый ZIP. Прогресс — на следующем экране.</div>
 </form></div>
+<dialog class="locale-dialog" id="locale-picker" aria-labelledby="locale-title">
+  <div class="locale-dialog-header">
+    <h2 id="locale-title"></h2>
+    <button type="button" class="locale-close" id="locale-close" autofocus aria-label="Закрыть">×</button>
+  </div>
+  <div class="locale-search-row">
+    <input type="text" inputmode="search" id="locale-search" aria-label="Поиск" autocomplete="off">
+    <button type="button" class="locale-close locale-search-clear" id="locale-clear" aria-label="Очистить поиск" hidden>×</button>
+  </div>
+  <p class="locale-status" id="locale-status" role="status"></p>
+  <ul class="locale-results" id="locale-results" aria-labelledby="locale-title"></ul>
+</dialog>
+<script src="/locale-picker.js" defer></script>
 <script>
 var DEF=${JSON.stringify(MAP)};
-var country=document.getElementById('country'),lang=document.getElementById('language'),cur=document.getElementById('currency');
-function applyDef(){var d=DEF[country.value];if(d){if(!lang.value||lang.dataset.auto)lang.value=d.language,lang.dataset.auto=1;if(!cur.value||cur.dataset.auto)cur.value=d.currency,cur.dataset.auto=1;}}
-country.addEventListener('change',function(){lang.dataset.auto=1;cur.dataset.auto=1;applyDef();});
-lang.addEventListener('input',function(){lang.dataset.auto='';});cur.addEventListener('input',function(){cur.dataset.auto='';});
-applyDef();
+var country=document.getElementById('country'),cur=document.getElementById('currency');
+function showCurrencyDefault(){var d=DEF[country.value];cur.placeholder=d?d.currency:'По стране';}
+country.addEventListener('change',showCurrencyDefault);
+showCurrencyDefault();
 var drop=document.getElementById('drop'),file=document.getElementById('file'),msg=document.getElementById('dropmsg');
 document.getElementById('pick').onclick=function(e){e.preventDefault();file.click();};
 file.onchange=function(){if(file.files[0])msg.textContent='📦 '+file.files[0].name+' ('+Math.round(file.files[0].size/1024)+' КБ)';};
 ['dragover','dragenter'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add('drag');});});
 ['dragleave','drop'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.remove('drag');});});
-drop.addEventListener('drop',function(e){if(e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
-document.getElementById('f').addEventListener('submit',function(){var g=document.getElementById('go');g.disabled=true;g.textContent='Загружаем…';});
+drop.addEventListener('drop',function(e){e.preventDefault();if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
+var trForm=document.getElementById('f'),trGo=document.getElementById('go'),trGoText=trGo.textContent;
+trForm.addEventListener('submit',function(e){
+  if(!file.files||!file.files[0]){e.preventDefault();drop.style.borderColor='#dc2626';msg.textContent='⚠ Выберите или перетащите ZIP-архив лендинга';drop.scrollIntoView({behavior:'smooth',block:'center'});return;}
+  drop.style.borderColor='';trGo.disabled=true;trGo.textContent='Загружаем…';
+});
+window.addEventListener('pageshow',function(){if(trGo){trGo.disabled=false;trGo.textContent=trGoText;}});
 var fkt=document.getElementById('formkit-toggle'),fkw=document.getElementById('formkit-select-wrap');
 if(fkt)fkt.addEventListener('change',function(){fkw.style.display=fkt.checked?'block':'none';});
 </script>`, { active: 'translate' });
@@ -293,7 +383,7 @@ function shortenPage(opts) {
 <form method="post" action="/shorten-upload" enctype="multipart/form-data" id="shorten-form">
   <div class="field">
     <label>Лендинг (.zip)</label>
-    <div class="drop" id="shorten-drop"><input type="file" name="archive" id="shorten-file" accept=".zip" required style="display:none">
+    <div class="drop" id="shorten-drop"><input type="file" name="archive" id="shorten-file" accept=".zip" style="display:none">
       <div id="shorten-dropmsg" class="disp" style="font-size:19px;font-weight:600;color:var(--ink)">Перетащите ZIP сюда</div>
       <div style="margin-top:6px">или <a href="#" id="shorten-pick">выберите файл</a></div></div>
     <span class="hint">Архив обрабатывается целиком. Изображения, формы, кнопки, цены, скидки, таймеры, код, а также api.php, error.php, success.php и папки success/ error/ не изменяются.</span>
@@ -337,13 +427,18 @@ document.getElementById('shorten-pick').onclick=function(e){e.preventDefault();f
 file.onchange=function(){if(file.files[0])msg.textContent='📦 '+file.files[0].name+' ('+Math.round(file.files[0].size/1024)+' КБ)';};
 ['dragover','dragenter'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add('drag');});});
 ['dragleave','drop'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.remove('drag');});});
-drop.addEventListener('drop',function(e){if(e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
+drop.addEventListener('drop',function(e){e.preventDefault();if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
 var radios=document.querySelectorAll('input[name=shortenMode]'),target=document.querySelector('input[name=targetWords]'),range=document.querySelector('input[name=reductionPercent]'),out=document.getElementById('percent-value');
 function sync(){var exact=document.querySelector('input[name=shortenMode]:checked').value==='target';target.disabled=!exact;range.disabled=exact;document.getElementById('target-card').style.opacity=exact?'1':'.66';document.getElementById('percent-card').style.opacity=exact?'.66':'1';}
 radios.forEach(function(r){r.addEventListener('change',sync);});
 range.addEventListener('input',function(){out.textContent=range.value+'%';});
 sync();
-document.getElementById('shorten-form').addEventListener('submit',function(){var g=document.getElementById('shorten-go');g.disabled=true;g.textContent='Загружаем…';});
+var shGo=document.getElementById('shorten-go'),shGoText=shGo.textContent;
+document.getElementById('shorten-form').addEventListener('submit',function(e){
+  if(!file.files||!file.files[0]){e.preventDefault();drop.style.borderColor='#dc2626';msg.textContent='⚠ Выберите или перетащите ZIP-архив лендинга';drop.scrollIntoView({behavior:'smooth',block:'center'});return;}
+  drop.style.borderColor='';shGo.disabled=true;shGo.textContent='Загружаем…';
+});
+window.addEventListener('pageshow',function(){if(shGo){shGo.disabled=false;shGo.textContent=shGoText;}});
 })();
 </script>`, { active: 'shorten' });
 }
@@ -357,7 +452,7 @@ function adaptPage(opts) {
 <form method="post" action="/adapt-upload" enctype="multipart/form-data" id="adapt-form">
   <div class="field">
     <label>Лендинг (.zip)</label>
-    <div class="drop" id="adapt-drop"><input type="file" name="archive" id="adapt-file" accept=".zip" required style="display:none">
+    <div class="drop" id="adapt-drop"><input type="file" name="archive" id="adapt-file" accept=".zip" style="display:none">
       <div id="adapt-dropmsg" class="disp" style="font-size:19px;font-weight:600;color:var(--ink)">Перетащите ZIP сюда</div>
       <div style="margin-top:6px">или <a href="#" id="adapt-pick">выберите файл</a></div></div>
     <span class="hint">Язык лендинга и старое название оффера определим сами по тексту. Файлы api.php, error.php, success.php и папки success/ error/ не трогаем.</span>
@@ -400,7 +495,7 @@ document.getElementById('adapt-pick').onclick=function(e){e.preventDefault();fil
 file.onchange=function(){if(file.files[0])msg.textContent='📦 '+file.files[0].name+' ('+Math.round(file.files[0].size/1024)+' КБ)';};
 ['dragover','dragenter'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add('drag');});});
 ['dragleave','drop'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.remove('drag');});});
-drop.addEventListener('drop',function(e){if(e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
+drop.addEventListener('drop',function(e){e.preventDefault();if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0]){file.files=e.dataTransfer.files;file.onchange();}});
 var photos=document.getElementById('ad-photos'),pdrop=document.getElementById('ad-photo-drop'),pmsg=document.getElementById('ad-photo-msg'),thumbs=document.getElementById('ad-photo-thumbs'),clear=document.getElementById('ad-photo-clear'),nameInput=document.getElementById('ad-new-name'),noname=document.getElementById('ad-photo-noname');
 function syncHint(){noname.style.display=(photos.files.length&&!nameInput.value.trim())?'block':'none';}
 function showPhotos(){thumbs.innerHTML='';var n=photos.files.length;clear.style.display=n?'inline':'none';pmsg.textContent=n?('🖼 Фото: '+n+(n>8?' (больше 8, лишние не примем)':'')):'Перетащите фото товара сюда';
@@ -411,15 +506,19 @@ clear.onclick=function(e){e.preventDefault();photos.value='';showPhotos();};
 photos.onchange=showPhotos;nameInput.addEventListener('input',syncHint);
 ['dragover','dragenter'].forEach(function(ev){pdrop.addEventListener(ev,function(e){e.preventDefault();pdrop.classList.add('drag');});});
 ['dragleave','drop'].forEach(function(ev){pdrop.addEventListener(ev,function(e){e.preventDefault();pdrop.classList.remove('drag');});});
-pdrop.addEventListener('drop',function(e){if(e.dataTransfer.files.length){photos.files=e.dataTransfer.files;showPhotos();}});
+pdrop.addEventListener('drop',function(e){e.preventDefault();if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length){photos.files=e.dataTransfer.files;showPhotos();}});
+var adGo=document.getElementById('adapt-go'),adGoText=adGo.textContent;
 document.getElementById('adapt-form').addEventListener('submit',function(e){
+  if(!file.files||!file.files[0]){e.preventDefault();drop.style.borderColor='#dc2626';msg.textContent='⚠ Выберите или перетащите ZIP-архив лендинга';drop.scrollIntoView({behavior:'smooth',block:'center'});return;}
+  drop.style.borderColor='';
   var v=document.getElementById('ad-vertical-toggle').checked&&document.getElementById('ad-vertical-to').value.trim();
   var f=document.getElementById('ad-offer-form').value.trim();
   var n=nameInput.value.trim(),ph=photos.files.length;
   if(!v&&!f&&!n&&!ph){e.preventDefault();alert('Выберите хотя бы одно изменение: новое название, фото оффера, новую вертикаль или новый форм-фактор.');return;}
   if(ph>8){e.preventDefault();alert('Фото оффера можно загрузить не больше 8.');return;}
-  var g=document.getElementById('adapt-go');g.disabled=true;g.textContent='Загружаем…';
+  adGo.disabled=true;adGo.textContent='Загружаем…';
 });
+window.addEventListener('pageshow',function(){if(adGo){adGo.disabled=false;adGo.textContent=adGoText;}});
 })();
 </script>`, { active: 'adapt' });
 }
@@ -439,7 +538,7 @@ function jobPage(job) {
     ? `<b>Смена оффера</b><span class="muted"> · без перевода и сокращения; язык, цены и формы сохраняются</span>${adaptSummary}${formSummary}`
     : (isShorten
       ? `<b>Сокращение лендинга</b> · ${shortenTarget}<span class="muted"> · формы, код и изображения защищены</span>${formSummary}`
-      : `<b>${esc(p.offerName)}</b> → <b>${esc(p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}`);
+      : `<b>${esc(p.offerName)}</b> → <b>${esc(p.country === 'auto' ? 'По тексту лендинга' : p.country)} / ${esc(p.language)}</b> · ${esc(p.newPrice)} ${esc(p.currency)} <span class="muted">(было ${esc(p.oldPrice)}, скидка ${esc(p.discount)})</span>${formSummary}`);
   const active = isAdapt ? 'adapt' : (isShorten ? 'shorten' : 'translate');
   const newHref = isAdapt ? '/adapt' : (isShorten ? '/shorten' : '/');
   const newLabel = isAdapt ? '＋ Новая адаптация' : (isShorten ? '＋ Новое сокращение' : '＋ Новый перевод');
@@ -486,10 +585,18 @@ var kept=r.report.images.filter(function(i){return i.kind==='product-kept'||i.ki
 }
 h+='</div>';resEl.innerHTML=h;}
 function esc(s){return String(s).replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c];});}
+var seenSeq=0,finished=false,reconnecting=false;
 var es=new EventSource('/events/'+JOB);
-es.onmessage=function(e){var ev=JSON.parse(e.data);if(ev.type==='status'){setStatus(ev.status);}else{line(ev);}if(ev.type==='done'&&ev.result){setStatus(ev.result.signoff&&ev.result.signoff.verdict==='review'?'review':'done');showResult(ev.result);es.close();}if(ev.type==='error'){setStatus('error');es.close();}};
-es.onerror=function(){};
-</script>`, { home: false, active: isShorten ? 'shorten' : 'translate', newHref, newLabel });
+es.onopen=function(){if(reconnecting){reconnecting=false;line({type:'progress',msg:'Связь с сервером восстановлена.'});}};
+es.onmessage=function(e){
+  var ev=JSON.parse(e.data);
+  if(ev.seq){if(ev.seq<=seenSeq)return;seenSeq=ev.seq;}
+  if(ev.type==='status'){setStatus(ev.status);}else{line(ev);}
+  if(ev.type==='done'&&ev.result){finished=true;setStatus(ev.result.signoff&&ev.result.signoff.verdict==='review'?'review':'done');showResult(ev.result);es.close();}
+  if(ev.type==='error'){finished=true;setStatus('error');es.close();}
+};
+es.onerror=function(){if(!finished&&!reconnecting&&es.readyState===EventSource.CONNECTING){reconnecting=true;line({type:'warn',msg:'Потеряна связь с сервером, переподключаемся…'});}};
+</script>`, { home: false, active, newHref, newLabel });
 }
 
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }

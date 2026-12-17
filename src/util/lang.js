@@ -43,7 +43,7 @@ const MAP = {
   BY: { name: 'Беларусь', language: 'Russian', currency: 'BYN', dial: '+375' },
   KZ: { name: 'Казахстан', language: 'Russian', currency: 'KZT', dial: '+7' },
   UZ: { name: 'Узбекистан', language: 'Uzbek', currency: 'UZS', dial: '+998' },
-  KG: { name: 'Киргизия', language: 'Russian', currency: 'KGS', dial: '+996' },
+  KG: { name: 'Кыргызстан', language: 'Kyrgyz', currency: 'KGS', dial: '+996' },
   TJ: { name: 'Таджикистан', language: 'Tajik', currency: 'TJS', dial: '+992' },
   TM: { name: 'Туркменистан', language: 'Russian', currency: 'TMT', dial: '+993' },
   AZ: { name: 'Азербайджан', language: 'Azerbaijani', currency: 'AZN', dial: '+994' },
@@ -120,7 +120,9 @@ const LANG_ISO = {
   'japanese': 'ja', 'korean': 'ko', 'thai': 'th', 'vietnamese': 'vi', 'indonesian': 'id', 'malay': 'ms',
   'hindi': 'hi', 'chinese': 'zh', 'chinese (traditional)': 'zh-Hant', 'chinese (simplified)': 'zh-Hans',
   'filipino': 'tl', 'tagalog': 'tl', 'albanian': 'sq', 'macedonian': 'mk', 'bosnian': 'bs', 'georgian': 'ka',
-  'azerbaijani': 'az', 'kazakh': 'kk', 'uzbek': 'uz', 'armenian': 'hy', 'persian': 'fa', 'farsi': 'fa'
+  'azerbaijani': 'az', 'kazakh': 'kk', 'uzbek': 'uz', 'kyrgyz': 'ky', 'kirghiz': 'ky',
+  'tajik': 'tg', 'turkmen': 'tk', 'belarusian': 'be', 'armenian': 'hy', 'persian': 'fa', 'farsi': 'fa',
+  'urdu': 'ur', 'bengali': 'bn', 'sinhala': 'si', 'nepali': 'ne', 'khmer': 'km', 'burmese': 'my', 'montenegrin': 'sr'
 };
 function langCode(language) {
   const k = String(language || '').trim().toLowerCase();
